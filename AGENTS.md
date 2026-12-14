@@ -6,8 +6,8 @@
 
 - Read-only: every action is `riskLevel: "read"`. Add a write action only when a maintainer asks.
 - Never run actions against a real Wazuh indexer unless asked. Tests in `src/plugin.spec.ts` stub `fetch`.
-- Keep `indexUsername`, `indexPassword` and other auth values out of logs, errors and action results, and keep `redirect: "error"` on authenticated searches.
-- Vulnerability actions target `wazuh-states-vulnerabilities-*` indexes. The validator only checks that one listed index has that prefix, so do not widen it. A failed request, including 404, throws; it never reads as zero findings.
+- Keep `indexUsername`, `indexPassword` and other auth values out of logs, errors and action results, require `https://` by default unless `allowInsecureHttp` is explicitly opted in, and keep `redirect: "error"` on authenticated searches.
+- Every `indexPattern` must match `^[A-Za-z0-9*._,:-]+$`, reject `..`, obey configured `indexPatterns` as a strict allowlist when present, and be URL-encoded into `/_search`. Vulnerability actions require every listed index to start with `wazuh-states-vulnerabilities-`. Failed searches, including 404, throw and never read as zero results.
 - Alert cursors are versioned (`WAZUH_CURSOR_VERSION`). Change the format by bumping it; legacy raw-array cursors are rejected on purpose.
 
 ## Verify
