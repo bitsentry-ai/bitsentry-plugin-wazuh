@@ -1,884 +1,388 @@
-import {
-  CURRENT_PLUGIN_CONTRACT_VERSION,
-  pluginSuccess,
-  type DesktopCodePlugin,
-  type DesktopPluginBuildDataSourceAuthContext,
-  type DesktopPluginBuildDataSourceProbeAuthContext,
-  type DesktopPluginCodeActionContext,
-  type DesktopPluginCodeActionHandlerResult,
-  type DesktopPluginPersistedDataSourceSetup,
-  type DesktopPluginResolveDataSourceSetupContext,
-} from "@bitsentry/plugin-sdk";
-import {
-  readOptionalRecord,
-  readOptionalString,
-  readRecord,
-  readString,
-  readStringArray,
-  requireString,
-} from "@bitsentry/plugin-sdk/parsers";
-import { postWazuhSearch, resolveCustomCaCertificates } from "./http.js";
-import {
-  VULNERABILITY_STATE_PATTERN,
-  buildWazuhSearchUrl,
-  collectConfiguredPatternSegments,
-  escapeWildcardValue,
-  hasVulnerabilityStateIndex,
-  isVulnerabilityStateIndexOnly,
-  readConfiguredIndexPatterns,
-  readList,
-  readNonNegativeInteger,
-  readOptionalBoolean,
-  readOptionalIsoTimestamp,
-  readPositiveInteger,
-  resolveWazuhIndexUrl,
-  validateAgentFilter,
-  validateIndexPattern,
-  validateSearchQuery,
-  validateWazuhUsername,
-} from "./validation.js";
+import type * as Sdk from "@bitsentry/plugin-sdk";
+import * as p from "@bitsentry/plugin-sdk/parsers";
+import * as r from "@bitsentry/plugin-sdk/runtime";
+import { postWazuhSearch } from "./http.js";
+import * as v from "./validation.js";
 
-const MAX_PAGE_SIZE = 100;
-const DEFAULT_SORT_ORDER = "desc" as const;
-const WAZUH_CURSOR_VERSION = 1;
-const WAZUH_ALERT_SORT_FIELDS = ["@timestamp", "_index", "_id"] as const;
-
-type WazuhAlertSortOrder = "asc" | "desc";
+type Rec = Record<string, unknown>;
+type ActionCtx = Sdk.DesktopPluginCodeActionContext;
+type Action = Sdk.DesktopCodePlugin["actions"][number];
+type SortOrder = "asc" | "desc";
 type SearchAfterValue = string | number | boolean | null;
 
-function buildAlertSort(
-  sortOrder: WazuhAlertSortOrder,
-): Record<string, WazuhAlertSortOrder>[] {
-  return WAZUH_ALERT_SORT_FIELDS.map((field) => ({
-    [field]: sortOrder,
-  }));
+const DEFAULT_SORT_ORDER = "desc" as const;
+const WAZUH_CURSOR_VERSION = 1;
+const ALERT_SORT_FIELDS = ["@timestamp", "_index", "_id"] as const;
+const MAX_AGENT_BUCKETS = 500;
+const MAX_FINDINGS_WINDOW = 10_000;
+const CVE_COUNT_PRECISION = 40_000;
+const FINDING_DESC_MAX = 300;
+const words = (s: string) => s.split(" ");
+const FINDING_SORT = words(
+  "agent.id package.name package.version vulnerability.id",
+).map((f) => ({ [f]: "asc" }));
+const FINDING_COLS = words(
+  "agent.id package.name package.version vulnerability.id vulnerability.severity",
+);
+const FINDING_FIELDS = words(
+  "agent.id agent.name host.os.full host.os.name host.os.platform host.os.version host.os.kernel package.name package.version package.type package.architecture package.path vulnerability.id vulnerability.severity vulnerability.score.base vulnerability.under_evaluation vulnerability.detected_at vulnerability.published_at vulnerability.description wazuh.cluster.name",
+);
+
+const pf = r.pluginField;
+const nonNeg = (x: unknown) => v.readInt(x, 0, 0);
+const recArr = (src: unknown, key: string) =>
+  p.readRecordArray(p.readNestedValue(src, key));
+const aggInt = (src: unknown, key: string) =>
+  nonNeg(p.readNestedValue(src, key));
+const termsAgg = (field: string, size: number) => ({ terms: { field, size } });
+const alertTitle = (src: Rec | undefined) =>
+  p.readString(p.readNestedValue(src, "rule.description")) ||
+  p.readString(src?.full_log) ||
+  "Wazuh alert";
+
+function pickStrings(entries: Rec, base: Rec = {}): Rec {
+  for (const [k, raw] of Object.entries(entries)) {
+    const val = p.readOptionalString(raw);
+    if (val !== undefined) base[k] = val;
+  }
+  return base;
 }
 
-function resolveWazuhErrorSourceSetup(
-  context: DesktopPluginResolveDataSourceSetupContext,
-): DesktopPluginPersistedDataSourceSetup {
-  const setupValues = readRecord(context.setupValues);
-  const indexUrl = readString(setupValues.indexUrl);
-  const indexUsername = readString(setupValues.indexUsername);
-  const indexPassword = readString(setupValues.indexPassword);
-  const indexPatterns = readStringArray(setupValues.indexPatterns);
-  const allowInsecureHttp = readOptionalBoolean(setupValues.allowInsecureHttp);
-  const caCertPath = readOptionalString(setupValues.caCertPath);
-  const caCertPem = readOptionalString(setupValues.caCertPem);
-
-  const configuration: Record<string, unknown> = {};
-  if (indexUrl.length > 0) {
-    configuration.baseUrl = indexUrl;
-  }
-  if (indexUsername.length > 0) {
-    configuration.indexUsername = indexUsername;
-  }
-  if (indexPatterns.length > 0) {
-    configuration.indexPatterns = indexPatterns;
-  }
-  if (allowInsecureHttp === true) {
-    configuration.allowInsecureHttp = true;
-  }
-  if (caCertPath !== undefined) {
-    configuration.caCertPath = caCertPath;
-  }
-  if (caCertPem !== undefined) {
-    configuration.caCertPem = caCertPem;
-  }
-
-  return {
-    accessTokenRef: indexPassword.length > 0 ? indexPassword : undefined,
-    configuration,
-  };
+function resolveSetup(ctx: Sdk.DesktopPluginResolveDataSourceSetupContext) {
+  const s = p.readRecord(ctx.setupValues);
+  const cfg = pickStrings({
+    baseUrl: s.indexUrl,
+    indexUsername: s.indexUsername,
+    caCertPath: s.caCertPath,
+    caCertPem: s.caCertPem,
+  });
+  const pats = p.readStringArray(s.indexPatterns);
+  if (pats.length > 0) cfg.indexPatterns = pats;
+  if (p.readOptionalBoolean(s.allowInsecureHttp) === true)
+    cfg.allowInsecureHttp = true;
+  const accessTokenRef = p.readOptionalString(s.indexPassword);
+  return { accessTokenRef, configuration: cfg };
 }
 
-function buildWazuhErrorSourceAuthFromParts(
-  accessTokenRef: unknown,
-  configuration: unknown,
-): Record<string, unknown> {
-  const config = readRecord(configuration);
-  const auth: Record<string, unknown> = { ...config };
-  const baseUrl = readString(config.baseUrl);
-  if (baseUrl.length > 0) {
-    auth.indexUrl = baseUrl;
-  }
-  const indexUsername = readString(config.indexUsername);
-  if (indexUsername.length > 0) {
-    auth.indexUsername = indexUsername;
-  }
-  const indexPassword = readString(accessTokenRef);
-  if (indexPassword.length > 0) {
-    auth.indexPassword = indexPassword;
-  }
-  const allowInsecureHttp = readOptionalBoolean(config.allowInsecureHttp);
-  if (allowInsecureHttp !== undefined) {
-    auth.allowInsecureHttp = allowInsecureHttp;
-  }
-
+const authBuilders = r.createDataSourceAuthBuilders((tok, configuration) => {
+  const c = p.readRecord(configuration);
+  const auth = pickStrings(
+    { indexUrl: c.baseUrl, indexUsername: c.indexUsername, indexPassword: tok },
+    { ...c },
+  );
+  const http = p.readOptionalBoolean(c.allowInsecureHttp);
+  if (http !== undefined) auth.allowInsecureHttp = http;
   return auth;
-}
+});
 
-function buildWazuhErrorSourceAuth(
-  context: DesktopPluginBuildDataSourceAuthContext,
-): Record<string, unknown> {
-  return buildWazuhErrorSourceAuthFromParts(
-    context.source.accessTokenRef,
-    context.source.configuration,
-  );
-}
+const isSortVal = (x: unknown): x is SearchAfterValue =>
+  x === null ||
+  typeof x === "string" ||
+  typeof x === "boolean" ||
+  (typeof x === "number" && Number.isFinite(x));
+const isSortTuple = (val: unknown): val is SearchAfterValue[] =>
+  Array.isArray(val) &&
+  val.length === ALERT_SORT_FIELDS.length &&
+  val.every(isSortVal);
 
-function buildWazuhErrorSourceProbeAuth(
-  context: DesktopPluginBuildDataSourceProbeAuthContext,
-): Record<string, unknown> {
-  return buildWazuhErrorSourceAuthFromParts(
-    context.persistedSetup.accessTokenRef,
-    context.persistedSetup.configuration,
-  );
-}
-
-function isSearchAfterValue(value: unknown): value is SearchAfterValue {
-  if (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean"
-  ) {
-    return true;
-  }
-
-  return typeof value === "number" && Number.isFinite(value);
-}
-
-function readSortOrder(value: unknown): WazuhAlertSortOrder {
-  if (value === undefined || value === null || value === "") {
-    return DEFAULT_SORT_ORDER;
-  }
-  if (value === "asc" || value === "desc") {
-    return value;
-  }
-
+function readSortOrder(val: unknown): SortOrder {
+  if (val == null || val === "") return DEFAULT_SORT_ORDER;
+  if (val === "asc" || val === "desc") return val;
   throw new Error("Wazuh sortOrder must be asc or desc.");
 }
 
-function decodeCursorPayload(value: string): unknown {
+function readSearchAfter(value: unknown, sortOrder: SortOrder) {
+  if (value == null || value === "") return undefined;
+  if (typeof value !== "string")
+    throw new Error("Wazuh cursor must be an opaque string.");
+  let parsed: unknown;
   try {
-    const decoded = Buffer.from(value, "base64url").toString("utf8");
-    return JSON.parse(decoded);
+    parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
   } catch (cause) {
     throw new Error("Wazuh cursor is invalid.", { cause });
   }
-}
-
-function readSearchAfter(
-  value: unknown,
-  sortOrder: WazuhAlertSortOrder,
-): SearchAfterValue[] | undefined {
-  if (value === undefined || value === null || value === "") {
-    return undefined;
-  }
-
-  if (typeof value !== "string") {
-    throw new Error("Wazuh cursor must be an opaque string.");
-  }
-
-  const parsed = decodeCursorPayload(value);
-  if (Array.isArray(parsed)) {
+  if (Array.isArray(parsed))
     throw new Error(
       "Wazuh cursor uses the legacy raw-array format; restart pagination without a cursor.",
     );
-  }
-
-  const envelope = readOptionalRecord(parsed);
-  const envelopeSortOrder = envelope?.sortOrder;
-  const envelopeSort = envelope?.sort;
+  const env = p.readOptionalRecord(parsed);
+  const ord = env?.sortOrder;
   if (
-    envelope?.v !== WAZUH_CURSOR_VERSION ||
-    (envelopeSortOrder !== "asc" && envelopeSortOrder !== "desc") ||
-    !Array.isArray(envelopeSort) ||
-    envelopeSort.length !== WAZUH_ALERT_SORT_FIELDS.length ||
-    !envelopeSort.every(isSearchAfterValue)
-  ) {
+    env?.v !== WAZUH_CURSOR_VERSION ||
+    (ord !== "asc" && ord !== "desc") ||
+    !isSortTuple(env.sort)
+  )
     throw new Error("Wazuh cursor is invalid.");
-  }
-
-  if (envelopeSortOrder !== sortOrder) {
+  if (ord !== sortOrder)
     throw new Error(
-      `Wazuh cursor sortOrder mismatch: cursor is ${envelopeSortOrder}, requested ${sortOrder}.`,
+      `Wazuh cursor sortOrder mismatch: cursor is ${ord}, requested ${sortOrder}.`,
     );
-  }
-
-  return envelopeSort;
+  return env.sort;
 }
 
-function encodeSearchAfter(
-  hit: Record<string, unknown> | undefined,
-  sortOrder: WazuhAlertSortOrder,
-): string {
-  const sortValues = hit?.sort;
-  if (
-    !Array.isArray(sortValues) ||
-    sortValues.length !== WAZUH_ALERT_SORT_FIELDS.length ||
-    !sortValues.every(isSearchAfterValue)
-  ) {
+function encodeSearchAfter(hit: Rec | undefined, sortOrder: SortOrder): string {
+  if (!isSortTuple(hit?.sort))
     throw new Error(
       "Wazuh search response omitted stable sort values required for pagination.",
     );
-  }
-
-  return Buffer.from(
-    JSON.stringify({
-      v: WAZUH_CURSOR_VERSION,
-      sortOrder,
-      sort: sortValues,
-    }),
-    "utf8",
-  ).toString("base64url");
+  const env = { v: WAZUH_CURSOR_VERSION, sortOrder, sort: hit.sort };
+  return Buffer.from(JSON.stringify(env), "utf8").toString("base64url");
 }
 
-function readWazuhSourceRecord(
-  hit: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  return readOptionalRecord(hit._source);
+function readLevelText(level: unknown): string {
+  const n = Number(level);
+  if (!Number.isFinite(n) || (n >= 4 && n < 8)) return "warning";
+  if (n >= 12) return "fatal";
+  return n >= 8 ? "error" : "info";
 }
 
-function readWazuhRuleRecord(
-  hit: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  return readOptionalRecord(readWazuhSourceRecord(hit)?.rule);
+function readWazuhUser(src: Rec | undefined): Rec | null {
+  const rec = p.readOptionalRecord(src?.user);
+  if (rec !== undefined) return rec;
+  const name =
+    p.readOptionalString(src?.user) ??
+    p.readOptionalString(p.readNestedValue(src, "data.dstuser")) ??
+    p.readOptionalString(p.readNestedValue(src, "data.srcuser"));
+  return name === undefined ? null : { username: name };
 }
 
-function readWazuhAgentRecord(
-  hit: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  return readOptionalRecord(readWazuhSourceRecord(hit)?.agent);
-}
-
-function readWazuhManagerRecord(
-  hit: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  return readOptionalRecord(readWazuhSourceRecord(hit)?.manager);
-}
-
-function readWazuhDescription(hit: Record<string, unknown>): string {
-  const ruleDescription = readString(readWazuhRuleRecord(hit)?.description);
-  if (ruleDescription.length > 0) {
-    return ruleDescription;
-  }
-
-  const fullLog = readString(readWazuhSourceRecord(hit)?.full_log);
-  if (fullLog.length > 0) {
-    return fullLog;
-  }
-
-  return "Wazuh alert";
-}
-
-function readWazuhLevelText(hit: Record<string, unknown>): string {
-  const rawLevel = Number(readWazuhRuleRecord(hit)?.level);
-  if (!Number.isFinite(rawLevel)) {
-    return "warning";
-  }
-
-  if (rawLevel >= 12) return "fatal";
-  if (rawLevel >= 8) return "error";
-  if (rawLevel >= 4) return "warning";
-  return "info";
-}
-
-function setTagIfNonEmpty(
-  tags: Record<string, unknown>,
-  key: string,
-  value: unknown,
-): void {
-  const normalized = readOptionalString(value);
-  if (normalized !== undefined) {
-    tags[key] = normalized;
-  }
-}
-
-function buildWazuhTags(hit: Record<string, unknown>): Record<string, unknown> {
-  const source = readWazuhSourceRecord(hit);
-  const rule = readWazuhRuleRecord(hit);
-  const agent = readWazuhAgentRecord(hit);
-  const manager = readWazuhManagerRecord(hit);
-  const decoder = readOptionalRecord(source?.decoder);
-  const tags: Record<string, unknown> = {};
-
-  setTagIfNonEmpty(tags, "ruleId", rule?.id);
-  if (rule?.level !== undefined) {
-    tags.ruleLevel = rule.level;
-  }
-  setTagIfNonEmpty(tags, "ruleDescription", rule?.description);
-  setTagIfNonEmpty(tags, "agentId", agent?.id);
-  setTagIfNonEmpty(tags, "agentName", agent?.name);
-  setTagIfNonEmpty(tags, "managerName", manager?.name);
-  setTagIfNonEmpty(tags, "location", source?.location);
-  setTagIfNonEmpty(tags, "decoderName", decoder?.name);
-
-  return tags;
-}
-
-function readWazuhUser(
-  source: Record<string, unknown> | undefined,
-): Record<string, unknown> | null {
-  const userRecord = readOptionalRecord(source?.user);
-  if (userRecord !== undefined) {
-    return userRecord;
-  }
-  const userName = readOptionalString(source?.user);
-  if (userName !== undefined) {
-    return { username: userName };
-  }
-  const data = readOptionalRecord(source?.data);
-  const dataUser =
-    readOptionalString(data?.dstuser) ?? readOptionalString(data?.srcuser);
-  if (dataUser !== undefined) {
-    return { username: dataUser };
-  }
-  return null;
-}
-
-function mapAlertToIssue(
-  hit: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const rawId = readString(hit._id);
-  if (rawId.length === 0) {
-    return undefined;
-  }
-  const index = readString(hit._index);
-  const externalId = index.length > 0 ? `${index}:${rawId}` : rawId;
-
-  const source = readWazuhSourceRecord(hit);
-  const rule = readWazuhRuleRecord(hit);
-  const agent = readWazuhAgentRecord(hit);
-  const manager = readWazuhManagerRecord(hit);
-  const timestamp = readOptionalIsoTimestamp(source?.["@timestamp"]);
-  const title = readWazuhDescription(hit);
-  const fullLog = readString(source?.full_log, title);
-  const agentName = readString(agent?.name);
-  const managerName = readString(manager?.name);
-  const location = readString(source?.location);
-  const culprit = agentName || location || null;
-
+function mapAlertToIssue(hit: Rec): Rec | undefined {
+  const rawId = p.readString(hit._id);
+  if (rawId.length === 0) return undefined;
+  const index = p.readString(hit._index);
+  const extId = index.length > 0 ? `${index}:${rawId}` : rawId;
+  const src = p.readOptionalRecord(hit._source);
+  const rule = p.readOptionalRecord(src?.rule);
+  const agent = p.readOptionalRecord(src?.agent);
+  const mgr = p.readOptionalRecord(src?.manager);
+  const ts = p.parseIsoDate(src?.["@timestamp"])?.toISOString() ?? null;
+  const title = alertTitle(src);
+  const agentName = p.readString(agent?.name);
+  const mgrName = p.readString(mgr?.name);
+  const location = p.readString(src?.location);
+  const tags = pickStrings({
+    ruleId: rule?.id,
+    ruleDescription: rule?.description,
+    agentId: agent?.id,
+    agentName: agent?.name,
+    managerName: mgr?.name,
+    location: src?.location,
+    decoderName: p.readNestedValue(src, "decoder.name"),
+  });
+  if (rule?.level !== undefined) tags.ruleLevel = rule.level;
   return {
-    id: externalId,
-    externalIssueId: externalId,
-    latestEventId: externalId,
+    id: extId,
+    externalIssueId: extId,
+    latestEventId: extId,
     title,
-    message: fullLog,
-    culprit,
-    type: readString(rule?.id),
+    message: p.readString(src?.full_log, title),
+    culprit: agentName || location || null,
+    type: p.readString(rule?.id),
     metadata: rule,
     projectIdentifier: index,
-    level: readWazuhLevelText(hit),
+    level: readLevelText(rule?.level),
     status: "unresolved",
     isUnhandled: true,
-    firstSeen: timestamp,
-    lastSeen: timestamp,
-    timestamp,
+    firstSeen: ts,
+    lastSeen: ts,
+    timestamp: ts,
     eventCount: 1,
     userCount: null,
-    tags: buildWazuhTags(hit),
-    environment: managerName,
+    tags,
+    environment: mgrName,
     platform: "wazuh",
-    contexts: source,
-    user: readWazuhUser(source),
-    serverName: agentName || managerName,
+    contexts: src,
+    user: readWazuhUser(src),
+    serverName: agentName || mgrName,
     transactionName: location,
     rawAlert: hit,
   };
 }
 
-function buildTimestampRangeClause(
-  input: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  const range: Record<string, string> = {};
-  const since = readString(input.since);
-  const until = readString(input.until);
-  if (since.length > 0) {
-    range.gte = since;
-  }
-  if (until.length > 0) {
-    range.lte = until;
-  }
-  if (Object.keys(range).length === 0) {
-    return undefined;
-  }
-  return {
-    range: {
-      "@timestamp": range,
-    },
-  };
+function agentWildcard(val: unknown, name: string) {
+  const raw = p.readOptionalString(val);
+  if (raw === undefined) return undefined;
+  const safe = v.assertText(raw, `Wazuh ${name} filter`, 256).toLowerCase();
+  const value = `*${safe.replace(/[\\*?]/g, "\\$&")}*`;
+  return { wildcard: { "agent.name": { value, case_insensitive: true } } };
 }
 
-function buildAgentWildcardClause(value: string): Record<string, unknown> {
-  return {
-    wildcard: {
-      "agent.name": {
-        value: `*${escapeWildcardValue(value)}*`,
-        case_insensitive: true,
-      },
-    },
-  };
+function buildQuery(input: Rec, query: string): Rec {
+  let clause: Rec = { match_all: {} };
+  if (query !== "*")
+    clause = { query_string: { query, max_determinized_states: 10_000 } };
+  const must: Rec[] = [clause];
+  const mustNot: Rec[] = [];
+  const range = pickStrings({ gte: input.since, lte: input.until });
+  if (Object.keys(range).length > 0)
+    must.push({ range: { "@timestamp": range } });
+  const afterTs = p.readOptionalString(input.afterTimestamp);
+  if (afterTs !== undefined)
+    must.push({ range: { "@timestamp": { gte: afterTs } } });
+  const inc = agentWildcard(input.include, "include");
+  if (inc !== undefined) must.push(inc);
+  const exc = agentWildcard(input.exclude, "exclude");
+  if (exc !== undefined) mustNot.push(exc);
+  if (mustNot.length > 0) return { bool: { must, must_not: mustNot } };
+  return { bool: { must } };
 }
 
-function buildQuery(
-  input: Record<string, unknown>,
-  query: string,
-): Record<string, unknown> {
-  const must: Record<string, unknown>[] = [];
-  const mustNot: Record<string, unknown>[] = [];
-  if (query === "*") {
-    must.push({ match_all: {} });
-  } else {
-    must.push({
-      query_string: {
-        query,
-        max_determinized_states: 10_000,
-      },
-    });
-  }
-
-  const rangeClause = buildTimestampRangeClause(input);
-  if (rangeClause !== undefined) {
-    must.push(rangeClause);
-  }
-
-  const afterTimestamp = readString(input.afterTimestamp);
-  if (afterTimestamp.length > 0) {
-    must.push({
-      range: {
-        "@timestamp": {
-          gte: afterTimestamp,
-        },
-      },
-    });
-  }
-
-  const include = validateAgentFilter(input.include, "include");
-  if (include !== undefined) {
-    must.push(buildAgentWildcardClause(include));
-  }
-
-  const exclude = validateAgentFilter(input.exclude, "exclude");
-  if (exclude !== undefined) {
-    mustNot.push(buildAgentWildcardClause(exclude));
-  }
-
-  const bool: Record<string, unknown> = { must };
-  if (mustNot.length > 0) {
-    bool.must_not = mustNot;
-  }
-
-  return { bool };
+function readTotalHits(payload: Rec, fallback: number): number {
+  const t = p.readNestedValue(payload, "hits.total");
+  const n = typeof t === "number" ? t : p.readNestedValue(t, "value");
+  return typeof n === "number" ? n : fallback;
 }
 
-function readTotalHits(
-  payload: Record<string, unknown>,
-  fallback: number,
-): number {
-  const hitsRecord = readOptionalRecord(payload.hits);
-  const total = hitsRecord?.total;
-  if (typeof total === "number") {
-    return total;
-  }
-
-  const totalRecord = readOptionalRecord(total);
-  if (typeof totalRecord?.value === "number") {
-    return totalRecord.value;
-  }
-
-  return fallback;
-}
-
-function readHitRecords(
-  payload: Record<string, unknown>,
-): Record<string, unknown>[] {
-  const hitsRecord = readOptionalRecord(payload.hits);
-  const rawHits = hitsRecord?.hits;
-  if (!Array.isArray(rawHits)) {
-    return [];
-  }
-  return rawHits.flatMap((entry) => {
-    const record = readOptionalRecord(entry);
-    return record === undefined ? [] : [record];
-  });
-}
-
-function formatOutput(input: {
-  indexPattern: string;
-  query: string;
-  items: readonly Record<string, unknown>[];
-  hasMore: boolean;
-}): string {
-  const lines = [
-    "Wazuh alerts",
-    `Index: ${input.indexPattern}`,
-    `Query: ${input.query}`,
-    `Results: ${String(input.items.length)}${input.hasMore ? "+" : ""}`,
-  ];
-
-  for (const hit of input.items.slice(0, 10)) {
-    const source = readWazuhSourceRecord(hit);
-    const rule = readWazuhRuleRecord(hit);
-    const timestamp = readString(source?.["@timestamp"], "unknown time");
-    const description =
-      readString(rule?.description) ||
-      readString(source?.full_log) ||
-      "Wazuh alert";
-    lines.push(`- ${timestamp} ${description}`);
-  }
-
-  if (input.hasMore) {
-    lines.push("More results available.");
-  }
-
-  return lines.join("\n");
-}
-
-function readAlertPagination(
-  input: Record<string, unknown>,
-  indexPattern: string,
-  sortOrder: WazuhAlertSortOrder,
-): {
-  searchAfter: SearchAfterValue[] | undefined;
-  offset: number | undefined;
-  usesCursor: boolean;
-} {
-  if (hasVulnerabilityStateIndex(indexPattern)) {
-    if (
-      input.cursor !== undefined &&
-      input.cursor !== null &&
-      input.cursor !== ""
-    ) {
+function readPagination(input: Rec, pat: string, order: SortOrder) {
+  if (v.hasVulnIndex(pat)) {
+    if (input.cursor != null && input.cursor !== "")
       throw new Error(
         "Wazuh cursor is not supported for vulnerability state indexes; restart pagination without a cursor.",
       );
-    }
-    return {
-      searchAfter: undefined,
-      offset: readNonNegativeInteger(input.offset, 0),
-      usesCursor: false,
-    };
+    const offset = nonNeg(input.offset);
+    return { searchAfter: undefined, offset, usesCursor: false };
   }
-  const searchAfter = readSearchAfter(input.cursor, sortOrder);
-  const hasLegacyOffset = input.offset !== undefined && input.offset !== null;
-  const usesLegacyOffset = searchAfter === undefined && hasLegacyOffset;
-  let offset: number | undefined;
-  if (usesLegacyOffset) {
-    offset = readNonNegativeInteger(input.offset, 0);
-  }
-  return {
-    searchAfter,
-    offset,
-    usesCursor: !usesLegacyOffset,
-  };
+  const searchAfter = readSearchAfter(input.cursor, order);
+  const legacy = searchAfter === undefined && input.offset != null;
+  const offset = legacy ? nonNeg(input.offset) : undefined;
+  return { searchAfter, offset, usesCursor: !legacy };
 }
 
-function resolveWazuhCredentials(auth: Record<string, unknown>): {
-  indexUrl: string;
-  indexUsername: string;
-  indexPassword: string;
-  configuredPatterns: string[];
-} {
-  const allowInsecureHttp =
-    readOptionalBoolean(auth.allowInsecureHttp) === true;
-  const indexUrl = resolveWazuhIndexUrl(auth.indexUrl, allowInsecureHttp);
-  const indexUsername = validateWazuhUsername(auth.indexUsername);
-  const indexPassword = requireString(auth.indexPassword, "indexPassword");
-  const configuredPatterns = readConfiguredIndexPatterns(auth.indexPatterns);
-  return { indexUrl, indexUsername, indexPassword, configuredPatterns };
-}
-
-async function searchAlerts(
-  context: DesktopPluginCodeActionContext,
-): Promise<DesktopPluginCodeActionHandlerResult> {
-  const { auth, input } = context;
-  const { indexUrl, indexUsername, indexPassword, configuredPatterns } =
-    resolveWazuhCredentials(auth);
-  const rawIndexPattern = readString(
-    input.indexPattern,
-    configuredPatterns[0] ?? "wazuh-alerts-*",
+async function searchAlerts(ctx: ActionCtx) {
+  const { auth, input } = ctx;
+  const creds = v.resolveWazuhCredentials(auth);
+  const cfg = creds.configuredPatterns;
+  const idx = v.validateIndexPattern(
+    p.readString(input.indexPattern, cfg[0] ?? "wazuh-alerts-*"),
+    cfg,
   );
-  const indexPattern = validateIndexPattern(
-    rawIndexPattern,
-    configuredPatterns,
+  const q = v.assertText(
+    p.readString(input.query, "*"),
+    "Wazuh query",
+    2_000,
+    true,
   );
-  const searchUrl = buildWazuhSearchUrl(indexUrl, indexPattern);
-  const query = validateSearchQuery(input.query);
-  const limit = Math.min(readPositiveInteger(input.limit, 20), MAX_PAGE_SIZE);
-  const sortOrder = readSortOrder(input.sortOrder);
-  const usesOffsetPagination = hasVulnerabilityStateIndex(indexPattern);
-  const { searchAfter, offset, usesCursor } = readAlertPagination(
-    input,
-    indexPattern,
-    sortOrder,
-  );
-  const requestSize = usesCursor ? limit + 1 : limit;
-  const body: Record<string, unknown> = {
-    query: buildQuery(input, query),
-    size: requestSize,
+  const limit = Math.min(v.readInt(input.limit, 1, 20), 100);
+  const order = readSortOrder(input.sortOrder);
+  const pg = readPagination(input, idx, order);
+  const body: Rec = {
+    query: buildQuery(input, q),
+    size: pg.usesCursor ? limit + 1 : limit,
   };
-  if (!usesOffsetPagination) {
-    body.sort = buildAlertSort(sortOrder);
-  }
-  if (searchAfter !== undefined) {
-    body.search_after = searchAfter;
-  } else if (offset !== undefined) {
-    body.from = offset;
-  }
+  if (!v.hasVulnIndex(idx))
+    body.sort = ALERT_SORT_FIELDS.map((f) => ({ [f]: order }));
+  if (pg.searchAfter !== undefined) body.search_after = pg.searchAfter;
+  else if (pg.offset !== undefined) body.from = pg.offset;
 
-  const caCertificates = await resolveCustomCaCertificates(auth, indexUrl);
-  const payload = await postWazuhSearch({
-    operation: `Wazuh alert search to ${indexUrl}`,
-    searchUrl,
-    indexPattern,
-    username: indexUsername,
-    password: indexPassword,
-    body,
-    operationContext: context.operation,
-    caCertificates,
-  });
-
-  const rawItems = readHitRecords(payload);
-  const items = usesCursor ? rawItems.slice(0, limit) : rawItems;
-  const total = readTotalHits(payload, rawItems.length);
-  let hasMore: boolean;
-  if (usesCursor) {
-    hasMore = rawItems.length > limit;
-  } else {
-    hasMore = (offset ?? 0) + items.length < total;
-  }
+  const payload = await postWazuhSearch(ctx, "alert", idx, creds, body);
+  const raw = recArr(payload, "hits.hits");
+  const items = pg.usesCursor ? raw.slice(0, limit) : raw;
+  const total = readTotalHits(payload, raw.length);
+  let hasMore = (pg.offset ?? 0) + items.length < total;
+  if (pg.usesCursor) hasMore = raw.length > limit;
   let nextCursor: string | undefined;
-  if (usesCursor && hasMore) {
-    nextCursor = encodeSearchAfter(items.at(-1), sortOrder);
-  }
-
-  return pluginSuccess(`Fetched ${String(items.length)} Wazuh alerts.`, {
+  if (pg.usesCursor && hasMore)
+    nextCursor = encodeSearchAfter(items.at(-1), order);
+  const lines = [
+    "Wazuh alerts",
+    `Index: ${idx}`,
+    `Query: ${q}`,
+    `Results: ${String(items.length)}${hasMore ? "+" : ""}`,
+    ...items.slice(0, 10).map((hit) => {
+      const src = p.readOptionalRecord(hit._source);
+      return `- ${p.readString(src?.["@timestamp"], "unknown time")} ${alertTitle(src)}`;
+    }),
+  ];
+  if (hasMore) lines.push("More results available.");
+  return r.pluginSuccess(`Fetched ${String(items.length)} Wazuh alerts.`, {
     items,
     hasMore,
     total,
     nextCursor,
-    output: formatOutput({
-      indexPattern,
-      query,
-      items,
-      hasMore,
-    }),
+    output: lines.join("\n"),
   });
 }
 
-async function queryIssues(
-  context: DesktopPluginCodeActionContext,
-): Promise<DesktopPluginCodeActionHandlerResult> {
-  const result = await searchAlerts(context);
-  const data = readRecord(result.data);
-  const rawItems = Array.isArray(data.items) ? data.items : [];
-  const items = rawItems.flatMap((entry) => {
-    const record = readOptionalRecord(entry);
-    return record === undefined ? [] : [record];
+async function queryIssues(ctx: ActionCtx) {
+  const d = p.readRecord((await searchAlerts(ctx)).data);
+  const items = p.readRecordArray(d.items);
+  const issues = items.flatMap((x) => {
+    const m = mapAlertToIssue(x);
+    return m === undefined ? [] : [m];
   });
-  const issues = items.flatMap((item) => {
-    const mapped = mapAlertToIssue(item);
-    return mapped === undefined ? [] : [mapped];
-  });
-  const hasMore = data.hasMore === true && items.length > 0;
-  const nextCursor = readOptionalString(data.nextCursor);
-
-  return pluginSuccess(`Fetched ${String(issues.length)} Wazuh issues.`, {
+  const hasMore = d.hasMore === true && items.length > 0;
+  return r.pluginSuccess(`Fetched ${String(issues.length)} Wazuh issues.`, {
     issues,
     hasMore,
-    nextCursor: hasMore ? nextCursor : undefined,
-    total: data.total,
-    output: data.output,
+    nextCursor: hasMore ? p.readOptionalString(d.nextCursor) : undefined,
+    total: d.total,
+    output: d.output,
   });
 }
 
-const MAX_AGENT_BUCKETS = 500;
-const MAX_FINDINGS_WINDOW = 10_000;
-const CVE_COUNT_PRECISION = 40_000;
-const FINDING_DESCRIPTION_MAX = 300;
-const FINDING_SORT = [
-  { "agent.id": "asc" },
-  { "package.name": "asc" },
-  { "package.version": "asc" },
-  { "vulnerability.id": "asc" },
-];
-const FINDING_FIELDS = [
-  "agent.id",
-  "agent.name",
-  "host.os.full",
-  "host.os.name",
-  "host.os.platform",
-  "host.os.version",
-  "host.os.kernel",
-  "package.name",
-  "package.version",
-  "package.type",
-  "package.architecture",
-  "package.path",
-  "vulnerability.id",
-  "vulnerability.severity",
-  "vulnerability.score.base",
-  "vulnerability.under_evaluation",
-  "vulnerability.detected_at",
-  "vulnerability.published_at",
-  "vulnerability.description",
-  "wazuh.cluster.name",
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).toLowerCase();
+const VULN_FILTERS: readonly [string, string, ((s: string) => string)?][] = [
+  ["severity", "vulnerability.severity", cap],
+  ["agentId", "agent.id"],
+  ["agentName", "agent.name"],
+  ["cluster", "wazuh.cluster.name"],
+  ["osPlatform", "host.os.platform", (s) => s.toLowerCase()],
+  ["packageType", "package.type"],
+  ["cveId", "vulnerability.id", (s) => s.toUpperCase()],
 ];
 
-function capitalize(value: string): string {
-  return `${value.charAt(0).toUpperCase()}${value.slice(1).toLowerCase()}`;
-}
-
-function buildVulnerabilityFilters(input: Record<string, unknown>): {
-  applied: Record<string, string[] | boolean>;
-  query: Record<string, unknown>;
-} {
+function buildVulnFilters(input: Rec) {
   const applied: Record<string, string[] | boolean> = {};
-  const filter: Record<string, unknown>[] = [];
-  const addTerms = (key: string, field: string, values: string[]) => {
-    if (values.length === 0) return;
-    applied[key] = values;
-    filter.push({ terms: { [field]: values } });
-  };
-  addTerms(
-    "severity",
-    "vulnerability.severity",
-    readList(input.severity).map(capitalize),
-  );
-  addTerms("agentId", "agent.id", readList(input.agentId));
-  addTerms("agentName", "agent.name", readList(input.agentName));
-  addTerms("cluster", "wazuh.cluster.name", readList(input.cluster));
-  addTerms(
-    "osPlatform",
-    "host.os.platform",
-    readList(input.osPlatform).map((value) => value.toLowerCase()),
-  );
-  addTerms("packageType", "package.type", readList(input.packageType));
-  addTerms(
-    "cveId",
-    "vulnerability.id",
-    readList(input.cveId).map((value) => value.toUpperCase()),
-  );
-  const underEvaluation = readOptionalBoolean(input.underEvaluation);
-  if (underEvaluation !== undefined) {
-    applied.underEvaluation = underEvaluation;
-    filter.push({
-      term: { "vulnerability.under_evaluation": underEvaluation },
-    });
+  const filter: Rec[] = [];
+  for (const [key, field, norm] of VULN_FILTERS) {
+    const raw = p.readDelimitedStringArray(input[key]);
+    const values = norm === undefined ? raw : raw.map(norm);
+    if (values.length > 0) {
+      applied[key] = values;
+      filter.push({ terms: { [field]: values } });
+    }
   }
-
-  return {
-    applied,
-    query: filter.length === 0 ? { match_all: {} } : { bool: { filter } },
-  };
+  const underEval = p.readOptionalBoolean(input.underEvaluation);
+  if (underEval !== undefined) {
+    applied.underEvaluation = underEval;
+    filter.push({ term: { "vulnerability.under_evaluation": underEval } });
+  }
+  const query = filter.length === 0 ? { match_all: {} } : { bool: { filter } };
+  return { applied, query };
 }
 
-function readVulnerabilityIndexPattern(
-  configuredPatterns: readonly string[],
-  input: Record<string, unknown>,
-): string {
-  let configuredSegments: string[] = [];
-  if (configuredPatterns.length > 0) {
-    configuredSegments = collectConfiguredPatternSegments(configuredPatterns);
-  }
-  const fallback =
-    configuredSegments.find(isVulnerabilityStateIndexOnly) ??
-    VULNERABILITY_STATE_PATTERN;
-  const rawPattern = readString(input.indexPattern, fallback);
-  const safeSyntax = validateIndexPattern(rawPattern, []);
-  if (!isVulnerabilityStateIndexOnly(safeSyntax)) {
-    throw new Error(
-      `Wazuh vulnerability queries read ${VULNERABILITY_STATE_PATTERN} indexes only.`,
-    );
-  }
-  try {
-    return validateIndexPattern(safeSyntax, configuredPatterns);
-  } catch (cause) {
-    throw new Error(
-      `Wazuh indexPattern "${safeSyntax}" is not permitted by configured indexPatterns; add "${VULNERABILITY_STATE_PATTERN}" to indexPatterns to enable vulnerability queries.`,
-      { cause },
-    );
-  }
-}
-
-async function searchVulnerabilityStates(
-  context: DesktopPluginCodeActionContext,
-  body: Record<string, unknown>,
-): Promise<{ indexPattern: string; payload: Record<string, unknown> }> {
-  const { auth, input } = context;
-  const { indexUrl, indexUsername, indexPassword, configuredPatterns } =
-    resolveWazuhCredentials(auth);
-  const indexPattern = readVulnerabilityIndexPattern(configuredPatterns, input);
-  const searchUrl = buildWazuhSearchUrl(indexUrl, indexPattern);
-  const caCertificates = await resolveCustomCaCertificates(auth, indexUrl);
-  const payload = await postWazuhSearch({
-    operation: `Wazuh vulnerability search to ${indexUrl}`,
-    searchUrl,
-    indexPattern,
-    username: indexUsername,
-    password: indexPassword,
-    body,
-    operationContext: context.operation,
-    caCertificates,
-  });
-
-  return { indexPattern, payload };
-}
-
-function readBuckets(aggregation: unknown): Record<string, unknown>[] {
-  const buckets = readOptionalRecord(aggregation)?.buckets;
-  if (!Array.isArray(buckets)) {
-    return [];
-  }
-  return buckets.flatMap((bucket) => {
-    const record = readOptionalRecord(bucket);
-    return record === undefined ? [] : [record];
-  });
-}
-
-function countBySeverity(aggregation: unknown): Record<string, number> {
-  return Object.fromEntries(
-    readBuckets(aggregation).map((bucket) => [
-      readString(bucket.key, "unknown"),
-      readNonNegativeInteger(bucket.doc_count, 0),
+const bySev = (agg: unknown): Record<string, number> =>
+  Object.fromEntries(
+    recArr(agg, "buckets").map((b) => [
+      p.readString(b.key, "unknown"),
+      nonNeg(b.doc_count),
     ]),
   );
+const fmtCounts = (c: Record<string, number>) =>
+  Object.entries(c)
+    .map(([k, n]) => `${k} ${String(n)}`)
+    .join(", ") || "none";
+const fmtFilters = (a: Record<string, string[] | boolean>) =>
+  Object.entries(a)
+    .map(([k, x]) => `${k}=${Array.isArray(x) ? x.join("|") : String(x)}`)
+    .join("; ") || "none";
+
+async function searchVuln(ctx: ActionCtx, body: Rec) {
+  const creds = v.resolveWazuhCredentials(ctx.auth);
+  const idx = v.readVulnIndexPattern(creds.configuredPatterns, ctx.input);
+  const payload = await postWazuhSearch(ctx, "vulnerability", idx, creds, body);
+  return { indexPattern: idx, payload };
 }
 
-function formatCounts(counts: Record<string, number>): string {
-  const entries = Object.entries(counts);
-  if (entries.length === 0) {
-    return "none";
-  }
-  return entries.map(([key, count]) => `${key} ${String(count)}`).join(", ");
-}
-
-function formatFilterEntry(key: string, value: string[] | boolean): string {
-  const formattedValue = Array.isArray(value) ? value.join("|") : String(value);
-  return `${key}=${formattedValue}`;
-}
-
-function formatFilters(applied: Record<string, string[] | boolean>): string {
-  const entries = Object.entries(applied);
-  if (entries.length === 0) {
-    return "none";
-  }
-  return entries
-    .map(([key, value]) => formatFilterEntry(key, value))
-    .join("; ");
-}
-
-async function summarizeVulnerabilities(
-  context: DesktopPluginCodeActionContext,
-): Promise<DesktopPluginCodeActionHandlerResult> {
-  const { applied, query } = buildVulnerabilityFilters(context.input);
-  const { indexPattern, payload } = await searchVulnerabilityStates(context, {
+async function summarizeVulnerabilities(ctx: ActionCtx) {
+  const { applied, query } = buildVulnFilters(ctx.input);
+  const sevAgg = termsAgg("vulnerability.severity", 10);
+  const { indexPattern, payload } = await searchVuln(ctx, {
     size: 0,
     track_total_hits: true,
     query,
     aggs: {
-      severity: { terms: { field: "vulnerability.severity", size: 10 } },
+      severity: sevAgg,
       pending: { filter: { term: { "vulnerability.under_evaluation": true } } },
       cves: {
         cardinality: {
@@ -887,261 +391,188 @@ async function summarizeVulnerabilities(
         },
       },
       agents: {
-        terms: { field: "agent.id", size: MAX_AGENT_BUCKETS },
+        ...termsAgg("agent.id", MAX_AGENT_BUCKETS),
         aggs: {
-          name: { terms: { field: "agent.name", size: 1 } },
-          platform: { terms: { field: "host.os.platform", size: 1 } },
-          severity: { terms: { field: "vulnerability.severity", size: 10 } },
+          name: termsAgg("agent.name", 1),
+          platform: termsAgg("host.os.platform", 1),
+          severity: sevAgg,
         },
       },
     },
   });
-  const aggregations = readRecord(payload.aggregations);
+  const aggs = p.readRecord(payload.aggregations);
   const total = readTotalHits(payload, 0);
-  const uniqueCves = readNonNegativeInteger(
-    readOptionalRecord(aggregations.cves)?.value,
-    0,
-  );
-  const agents = readBuckets(aggregations.agents).map((bucket) => ({
-    agentId: readString(bucket.key),
-    agentName: readOptionalString(readBuckets(bucket.name)[0]?.key),
-    osPlatform: readOptionalString(readBuckets(bucket.platform)[0]?.key),
-    total: readNonNegativeInteger(bucket.doc_count, 0),
-    bySeverity: countBySeverity(bucket.severity),
+  const uniqueCves = aggInt(aggs, "cves.value");
+  const agents = recArr(aggs, "agents.buckets").map((b) => ({
+    agentId: p.readString(b.key),
+    agentName: p.readOptionalString(recArr(b, "name.buckets")[0]?.key),
+    osPlatform: p.readOptionalString(recArr(b, "platform.buckets")[0]?.key),
+    total: nonNeg(b.doc_count),
+    bySeverity: bySev(b.severity),
   }));
   const data = {
     total,
-    bySeverity: countBySeverity(aggregations.severity),
-    pendingEvaluation: readNonNegativeInteger(
-      readOptionalRecord(aggregations.pending)?.doc_count,
-      0,
-    ),
+    bySeverity: bySev(aggs.severity),
+    pendingEvaluation: aggInt(aggs, "pending.doc_count"),
     uniqueCves,
     uniqueCvesApproximate: uniqueCves > CVE_COUNT_PRECISION,
     agents,
-    agentsTruncated:
-      readNonNegativeInteger(
-        readOptionalRecord(aggregations.agents)?.sum_other_doc_count,
-        0,
-      ) > 0,
+    agentsTruncated: aggInt(aggs, "agents.sum_other_doc_count") > 0,
     filters: applied,
     indexPattern,
     retrievedAt: new Date().toISOString(),
   };
-  const truncationLines: string[] = [];
-  if (data.agentsTruncated) {
-    truncationLines.push(
-      `More than ${String(MAX_AGENT_BUCKETS)} agents; narrow the filter.`,
-    );
-  }
-  const output = [
+  const lines = [
     "Wazuh vulnerability summary",
     `Index: ${indexPattern}`,
-    `Filters: ${formatFilters(applied)}`,
-    `Findings: ${String(total)} (${formatCounts(data.bySeverity)})`,
+    `Filters: ${fmtFilters(applied)}`,
+    `Findings: ${String(total)} (${fmtCounts(data.bySeverity)})`,
     `Pending evaluation: ${String(data.pendingEvaluation)}`,
     `Unique CVEs: ${String(uniqueCves)}${data.uniqueCvesApproximate ? " (approximate)" : ""}`,
     ...agents.map(
-      (agent) =>
-        `- ${agent.agentId} ${agent.agentName ?? "unknown agent"} (${agent.osPlatform ?? "unknown OS"}): ${String(agent.total)} (${formatCounts(agent.bySeverity)})`,
+      (a) =>
+        `- ${a.agentId} ${a.agentName ?? "unknown agent"} (${a.osPlatform ?? "unknown OS"}): ${String(a.total)} (${fmtCounts(a.bySeverity)})`,
     ),
-    ...truncationLines,
-    `Retrieved: ${data.retrievedAt}`,
-  ].join("\n");
-
-  return pluginSuccess(
-    `Counted ${String(total)} Wazuh vulnerability findings.`,
-    { ...data, output },
-  );
+  ];
+  if (data.agentsTruncated)
+    lines.push(
+      `More than ${String(MAX_AGENT_BUCKETS)} agents; narrow the filter.`,
+    );
+  lines.push(`Retrieved: ${data.retrievedAt}`);
+  const summary = `Counted ${String(total)} Wazuh vulnerability findings.`;
+  return r.pluginSuccess(summary, { ...data, output: lines.join("\n") });
 }
 
-function readPath(source: Record<string, unknown>, path: string): unknown {
-  return path
-    .split(".")
-    .reduce<unknown>((value, key) => readOptionalRecord(value)?.[key], source);
-}
-
-function formatFindingFieldValue(field: string, value: unknown): unknown {
-  if (typeof value === "string" && value.trim().length > 0) {
-    if (
-      field === "vulnerability.description" &&
-      value.length > FINDING_DESCRIPTION_MAX
-    ) {
-      return `${value.slice(0, FINDING_DESCRIPTION_MAX - 1)}…`;
-    }
-    return value;
+function mapFinding(hit: Rec) {
+  const src = p.readRecord(hit._source);
+  const out = pickStrings({ _index: hit._index, _id: hit._id });
+  for (const f of FINDING_FIELDS) {
+    const val = p.readNestedValue(src, f);
+    if (typeof val === "string" && val.trim().length > 0) {
+      const cut =
+        f === "vulnerability.description" && val.length > FINDING_DESC_MAX;
+      out[f] = cut ? `${val.slice(0, FINDING_DESC_MAX - 1)}…` : val;
+    } else if (
+      typeof val === "boolean" ||
+      (typeof val === "number" && Number.isFinite(val))
+    )
+      out[f] = val;
   }
-  if (
-    typeof value === "boolean" ||
-    (typeof value === "number" && Number.isFinite(value))
-  ) {
-    return value;
-  }
-  return undefined;
+  return out;
 }
 
-function mapVulnerabilityFinding(
-  hit: Record<string, unknown>,
-): Record<string, unknown> {
-  const source = readRecord(hit._source);
-  const finding: Record<string, unknown> = {};
-  for (const field of FINDING_FIELDS) {
-    const formatted = formatFindingFieldValue(field, readPath(source, field));
-    if (formatted !== undefined) {
-      finding[field] = formatted;
-    }
-  }
-  const index = readString(hit._index);
-  const id = readString(hit._id);
-  if (index.length > 0) finding._index = index;
-  if (id.length > 0) finding._id = id;
-
-  return finding;
-}
-
-function formatFindingSummaryLine(finding: Record<string, unknown>): string {
-  const agentId = readString(finding["agent.id"], "?");
-  const packageName = readString(finding["package.name"], "?");
-  const packageVersion = readString(finding["package.version"], "?");
-  const vulnerabilityId = readString(finding["vulnerability.id"], "?");
-  const severity = readString(finding["vulnerability.severity"], "?");
-  return `- ${agentId} ${packageName} ${packageVersion} ${vulnerabilityId} ${severity}`;
-}
-
-async function listVulnerabilities(
-  context: DesktopPluginCodeActionContext,
-): Promise<DesktopPluginCodeActionHandlerResult> {
-  const { input } = context;
-  const { applied, query } = buildVulnerabilityFilters(input);
-  const limit = Math.min(readPositiveInteger(input.limit, 50), MAX_PAGE_SIZE);
-  const offset = readNonNegativeInteger(input.offset, 0);
-  if (offset + limit > MAX_FINDINGS_WINDOW) {
+async function listVulnerabilities(ctx: ActionCtx) {
+  const { applied, query } = buildVulnFilters(ctx.input);
+  const limit = Math.min(v.readInt(ctx.input.limit, 1, 50), 100);
+  const offset = nonNeg(ctx.input.offset);
+  if (offset + limit > MAX_FINDINGS_WINDOW)
     throw new Error(
       `Wazuh pages reach only the first ${String(MAX_FINDINGS_WINDOW)} findings of one filter; narrow it by agent or severity.`,
     );
-  }
-  const { indexPattern, payload } = await searchVulnerabilityStates(context, {
+  const { indexPattern, payload } = await searchVuln(ctx, {
     size: limit,
     from: offset,
     track_total_hits: true,
     sort: FINDING_SORT,
     query,
   });
-  const hits = readHitRecords(payload);
-  const findings = hits.map(mapVulnerabilityFinding);
+  const findings = recArr(payload, "hits.hits").map(mapFinding);
   const total = readTotalHits(payload, findings.length);
-  const hasMore = offset + findings.length < total;
-  const moreLines: string[] = [];
-  if (hasMore) {
-    moreLines.push(
-      `More findings available from offset ${String(offset + findings.length)}.`,
-    );
-  }
-  let showingLine = `Showing 0 of ${String(total)}`;
-  if (findings.length > 0) {
-    showingLine = `Showing ${String(offset + 1)}-${String(offset + findings.length)} of ${String(total)}`;
-  }
-  const output = [
+  const nextOff = offset + findings.length;
+  const hasMore = nextOff < total;
+  let showing = `Showing 0 of ${String(total)}`;
+  if (findings.length > 0)
+    showing = `Showing ${String(offset + 1)}-${String(nextOff)} of ${String(total)}`;
+  const fLine = (f: Rec) =>
+    `- ${FINDING_COLS.map((k) => p.readString(f[k], "?")).join(" ")}`;
+  const lines = [
     "Wazuh vulnerability findings",
     `Index: ${indexPattern}`,
-    `Filters: ${formatFilters(applied)}`,
-    showingLine,
-    ...findings.slice(0, 20).map(formatFindingSummaryLine),
-    ...moreLines,
-  ].join("\n");
-
-  return pluginSuccess(
-    `Fetched ${String(findings.length)} of ${String(total)} Wazuh vulnerability findings.`,
-    {
-      findings,
-      total,
-      offset,
-      hasMore,
-      nextOffset: hasMore ? offset + findings.length : undefined,
-      filters: applied,
-      indexPattern,
-      retrievedAt: new Date().toISOString(),
-      output,
-    },
-  );
+    `Filters: ${fmtFilters(applied)}`,
+    showing,
+    ...findings.slice(0, 20).map(fLine),
+  ];
+  if (hasMore)
+    lines.push(`More findings available from offset ${String(nextOff)}.`);
+  const summary = `Fetched ${String(findings.length)} of ${String(total)} Wazuh vulnerability findings.`;
+  return r.pluginSuccess(summary, {
+    findings,
+    total,
+    offset,
+    hasMore,
+    nextOffset: hasMore ? nextOff : undefined,
+    filters: applied,
+    indexPattern,
+    retrievedAt: new Date().toISOString(),
+    output: lines.join("\n"),
+  });
 }
 
-const VULNERABILITY_FILTER_FIELDS = [
-  {
-    key: "severity",
-    label: "Severity",
-    type: "string",
-    required: false,
+const ALERT_SEARCH_FIELDS = [
+  pf("query", "Query", { defaultValue: "*" }),
+  pf("indexPattern", "Index pattern", {
+    placeholder: "wazuh-alerts-*",
+    description:
+      "Defaults to the first configured index pattern or wazuh-alerts-*.",
+  }),
+  pf("limit", "Limit", { type: "number", defaultValue: 20 }),
+  pf("cursor", "Cursor"),
+  pf("sortOrder", "Sort order", { defaultValue: DEFAULT_SORT_ORDER }),
+  pf("since", "Since"),
+  pf("until", "Until"),
+  pf("include", "Include agent"),
+  pf("exclude", "Exclude agent"),
+  pf("afterTimestamp", "After timestamp"),
+];
+
+const VULN_FILTER_FIELDS = [
+  pf("severity", "Severity", {
     description: "Comma separated, for example Critical,High.",
-  },
-  {
-    key: "agentId",
-    label: "Agent ID",
-    type: "string",
-    required: false,
+  }),
+  pf("agentId", "Agent ID", {
     description: "Comma separated exact agent IDs, for example 003.",
-  },
-  {
-    key: "agentName",
-    label: "Agent name",
-    type: "string",
-    required: false,
+  }),
+  pf("agentName", "Agent name", {
     description: "Comma separated exact agent names.",
-  },
-  {
-    key: "cluster",
-    label: "Cluster",
-    type: "string",
-    required: false,
+  }),
+  pf("cluster", "Cluster", {
     description: "Exact wazuh.cluster.name, as filtered on the dashboard.",
-  },
-  {
-    key: "osPlatform",
-    label: "OS platform",
-    type: "string",
-    required: false,
+  }),
+  pf("osPlatform", "OS platform", {
     description:
       "Comma separated host.os.platform values, for example ubuntu,debian.",
-  },
-  {
-    key: "packageType",
-    label: "Package type",
-    type: "string",
-    required: false,
+  }),
+  pf("packageType", "Package type", {
     description: "Comma separated package.type values, for example deb.",
-  },
-  {
-    key: "cveId",
-    label: "CVE ID",
-    type: "string",
-    required: false,
-  },
-  {
-    key: "underEvaluation",
-    label: "Pending evaluation",
+  }),
+  pf("cveId", "CVE ID"),
+  pf("underEvaluation", "Pending evaluation", {
     type: "boolean",
-    required: false,
     description:
       "true for findings still pending evaluation, false for evaluated ones.",
-  },
-  {
-    key: "indexPattern",
-    label: "Index pattern",
-    type: "string",
-    required: false,
-    placeholder: VULNERABILITY_STATE_PATTERN,
-    description: `Defaults to the configured vulnerability pattern or ${VULNERABILITY_STATE_PATTERN}.`,
-  },
-] as const;
+  }),
+  pf("indexPattern", "Index pattern", {
+    placeholder: v.VULNERABILITY_STATE_PATTERN,
+    description: `Defaults to the configured vulnerability pattern or ${v.VULNERABILITY_STATE_PATTERN}.`,
+  }),
+];
 
-const plugin: DesktopCodePlugin = {
+const readAction = (
+  id: string,
+  title: string,
+  description: string,
+  fields: Action["fields"],
+  execute: Action["execute"],
+): Action => ({ id, title, description, riskLevel: "read", fields, execute });
+
+const plugin: Sdk.DesktopCodePlugin = {
   type: "data_source",
   id: "wazuh",
   name: "Wazuh",
   version: "0.1.0",
   description: "Queries Wazuh/OpenSearch alert indexes as a local code plugin.",
   metadata: {
-    contractVersion: CURRENT_PLUGIN_CONTRACT_VERSION,
+    contractVersion: r.CURRENT_PLUGIN_CONTRACT_VERSION,
     dataSource: {
       sourceType: "wazuh",
       setupFields: [
@@ -1202,247 +633,64 @@ const plugin: DesktopCodePlugin = {
       ],
     },
   },
-  dataSource: {
-    resolveSetup: resolveWazuhErrorSourceSetup,
-    buildAuth: buildWazuhErrorSourceAuth,
-    buildProbeAuth: buildWazuhErrorSourceProbeAuth,
-  },
+  dataSource: { resolveSetup, ...authBuilders },
   auth: {
     fields: [
-      {
-        key: "indexUrl",
-        label: "Wazuh index URL",
-        type: "string",
-        required: true,
-      },
-      {
-        key: "indexUsername",
-        label: "Wazuh index username",
-        type: "string",
-        required: true,
-      },
-      {
-        key: "indexPassword",
-        label: "Wazuh index password",
-        type: "string",
+      pf("indexUrl", "Wazuh index URL", { required: true }),
+      pf("indexUsername", "Wazuh index username", { required: true }),
+      pf("indexPassword", "Wazuh index password", {
         required: true,
         secret: true,
-      },
-      {
-        key: "allowInsecureHttp",
-        label: "Allow plaintext HTTP",
+      }),
+      pf("allowInsecureHttp", "Allow plaintext HTTP", {
         type: "boolean",
-        required: false,
         defaultValue: false,
-      },
-      {
-        key: "caCertPath",
-        label: "Custom CA certificate path",
-        type: "string",
-        required: false,
-      },
-      {
-        key: "caCertPem",
-        label: "Custom CA certificate PEM",
-        type: "string",
-        required: false,
-      },
+      }),
+      pf("caCertPath", "Custom CA certificate path"),
+      pf("caCertPem", "Custom CA certificate PEM"),
     ],
   },
   actions: [
-    {
-      id: "query_issues",
-      title: "Query Wazuh issues",
-      description:
-        "Search Wazuh/OpenSearch alerts and return normalized issue records for sync.",
-      riskLevel: "read",
-      fields: [
-        {
-          key: "query",
-          label: "Query",
-          type: "string",
-          required: false,
-          defaultValue: "*",
-        },
-        {
-          key: "indexPattern",
-          label: "Index pattern",
-          type: "string",
-          required: false,
-          placeholder: "wazuh-alerts-*",
-          description:
-            "Defaults to the first configured index pattern or wazuh-alerts-*.",
-        },
-        {
-          key: "limit",
-          label: "Limit",
+    readAction(
+      "query_issues",
+      "Query Wazuh issues",
+      "Search Wazuh/OpenSearch alerts and return normalized issue records for sync.",
+      [...ALERT_SEARCH_FIELDS],
+      queryIssues,
+    ),
+    readAction(
+      "search_alerts",
+      "Search Wazuh alerts",
+      "Search Wazuh/OpenSearch alerts and return raw hits.",
+      [
+        ...ALERT_SEARCH_FIELDS.slice(0, 3),
+        pf("offset", "Offset", {
           type: "number",
-          required: false,
-          defaultValue: 20,
-        },
-        {
-          key: "cursor",
-          label: "Cursor",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "sortOrder",
-          label: "Sort order",
-          type: "string",
-          required: false,
-          defaultValue: DEFAULT_SORT_ORDER,
-        },
-        {
-          key: "since",
-          label: "Since",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "until",
-          label: "Until",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "include",
-          label: "Include agent",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "exclude",
-          label: "Exclude agent",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "afterTimestamp",
-          label: "After timestamp",
-          type: "string",
-          required: false,
-        },
-      ],
-      execute: queryIssues,
-    },
-    {
-      id: "search_alerts",
-      title: "Search Wazuh alerts",
-      description: "Search Wazuh/OpenSearch alerts and return raw hits.",
-      riskLevel: "read",
-      fields: [
-        {
-          key: "query",
-          label: "Query",
-          type: "string",
-          required: false,
-          defaultValue: "*",
-        },
-        {
-          key: "indexPattern",
-          label: "Index pattern",
-          type: "string",
-          required: false,
-          placeholder: "wazuh-alerts-*",
-          description:
-            "Defaults to the first configured index pattern or wazuh-alerts-*.",
-        },
-        {
-          key: "limit",
-          label: "Limit",
-          type: "number",
-          required: false,
-          defaultValue: 20,
-        },
-        {
-          key: "offset",
-          label: "Offset",
-          type: "number",
-          required: false,
           defaultValue: 0,
           description: "Legacy pagination. Use cursor for stable pagination.",
-        },
-        {
-          key: "cursor",
-          label: "Cursor",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "sortOrder",
-          label: "Sort order",
-          type: "string",
-          required: false,
-          defaultValue: DEFAULT_SORT_ORDER,
-        },
-        {
-          key: "include",
-          label: "Include agent",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "exclude",
-          label: "Exclude agent",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "afterTimestamp",
-          label: "After timestamp",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "since",
-          label: "Since",
-          type: "string",
-          required: false,
-        },
-        {
-          key: "until",
-          label: "Until",
-          type: "string",
-          required: false,
-        },
+        }),
+        ...ALERT_SEARCH_FIELDS.slice(3),
       ],
-      execute: searchAlerts,
-    },
-    {
-      id: "summarize_vulnerabilities",
-      title: "Summarize Wazuh vulnerabilities",
-      description:
-        "Count current Wazuh vulnerability findings by severity and agent, with exact totals and the filters used.",
-      riskLevel: "read",
-      fields: [...VULNERABILITY_FILTER_FIELDS],
-      execute: summarizeVulnerabilities,
-    },
-    {
-      id: "list_vulnerabilities",
-      title: "List Wazuh vulnerabilities",
-      description:
-        "List current Wazuh vulnerability findings one page at a time, with the fields the Linux CVE Status evaluator reads.",
-      riskLevel: "read",
-      fields: [
-        ...VULNERABILITY_FILTER_FIELDS,
-        {
-          key: "limit",
-          label: "Limit",
-          type: "number",
-          required: false,
-          defaultValue: 50,
-        },
-        {
-          key: "offset",
-          label: "Offset",
-          type: "number",
-          required: false,
-          defaultValue: 0,
-        },
+      searchAlerts,
+    ),
+    readAction(
+      "summarize_vulnerabilities",
+      "Summarize Wazuh vulnerabilities",
+      "Count current Wazuh vulnerability findings by severity and agent, with exact totals and the filters used.",
+      [...VULN_FILTER_FIELDS],
+      summarizeVulnerabilities,
+    ),
+    readAction(
+      "list_vulnerabilities",
+      "List Wazuh vulnerabilities",
+      "List current Wazuh vulnerability findings one page at a time, with the fields the Linux CVE Status evaluator reads.",
+      [
+        ...VULN_FILTER_FIELDS,
+        pf("limit", "Limit", { type: "number", defaultValue: 50 }),
+        pf("offset", "Offset", { type: "number", defaultValue: 0 }),
       ],
-      execute: listVulnerabilities,
-    },
+      listVulnerabilities,
+    ),
   ],
 };
 

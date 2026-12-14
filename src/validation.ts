@@ -1,329 +1,177 @@
-import { validateBaseUrl } from "@bitsentry/plugin-sdk/http";
-import {
-  parseIsoDate,
-  readOptionalString,
-  readString,
-  readStringArray,
-  requireString,
-} from "@bitsentry/plugin-sdk/parsers";
+import * as h from "@bitsentry/plugin-sdk/http";
+import * as p from "@bitsentry/plugin-sdk/parsers";
 
-const WAZUH_VULNERABILITY_INDEX_PREFIX = "wazuh-states-vulnerabilities-";
-export const VULNERABILITY_STATE_PATTERN = `${WAZUH_VULNERABILITY_INDEX_PREFIX}*`;
-
+const VULN_PREFIX = "wazuh-states-vulnerabilities-";
+const VULN_PAT = `${VULN_PREFIX}*`;
+export const VULNERABILITY_STATE_PATTERN = VULN_PAT;
 const INDEX_PATTERN_REGEX = /^[A-Za-z0-9*._,-]+$/;
-const MAX_INDEX_PATTERN_LENGTH = 512;
-const MAX_INDEX_SEGMENT_LENGTH = 255;
-const MAX_QUERY_LENGTH = 2_000;
-const MAX_FILTER_LENGTH = 256;
 
-function hasControlCharacter(value: string, allowWhitespace = false): boolean {
-  for (let index = 0; index < value.length; index += 1) {
-    const code = value.charCodeAt(index);
-    const isAllowedWhitespace =
-      allowWhitespace && (code === 0x09 || code === 0x0a || code === 0x0d);
-    if ((code <= 0x1f && !isAllowedWhitespace) || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
+export type WazuhCredentials = ReturnType<typeof resolveWazuhCredentials>;
 
-export function readOptionalBoolean(value: unknown): boolean | undefined {
-  if (value === true || value === "true") {
-    return true;
-  }
-  if (value === false || value === "false") {
-    return false;
-  }
-  return undefined;
-}
+const hasControlChar = (value: string, ws = false) =>
+  ws ? /(?![\t\n\r])\p{Cc}/u.test(value) : /\p{Cc}/u.test(value);
 
-export function resolveWazuhIndexUrl(
-  value: unknown,
-  allowInsecureHttp = false,
-): string {
-  const rawUrl = requireString(value, "indexUrl");
-  let preview: URL;
+function resolveWazuhIndexUrl(value: unknown, allowHttp = false): string {
+  const raw = p.requireString(value, "indexUrl");
+  let proto: string;
   try {
-    preview = new URL(rawUrl);
+    proto = new URL(raw).protocol;
   } catch (cause) {
     throw new Error("Wazuh index URL is not a valid URL.", { cause });
   }
-
-  if (preview.protocol === "http:" && !allowInsecureHttp) {
+  if (proto === "http:" && !allowHttp)
     throw new Error(
       'Wazuh index URL must use https:// by default; enable "Allow plaintext HTTP" (allowInsecureHttp) only for trusted local indexers.',
     );
-  }
-
-  if (preview.protocol !== "https:" && preview.protocol !== "http:") {
+  if (proto !== "https:" && proto !== "http:")
     throw new Error(
       "Wazuh index URL must use https:// (or http:// when allowInsecureHttp is enabled).",
     );
-  }
-
-  const normalized = validateBaseUrl(rawUrl, {
-    allowHttp: allowInsecureHttp,
-    preservePath: true,
-  });
-  const path = normalized.pathname === "/" ? "" : normalized.pathname;
-  return `${normalized.origin}${path}`;
+  const url = h.validateBaseUrl(raw, { allowHttp, preservePath: true });
+  return h.formatNormalizedBaseUrl(url);
 }
 
-export function validateWazuhUsername(value: unknown): string {
-  const username = requireString(value, "indexUsername");
-  if (username.includes(":") || hasControlCharacter(username)) {
+function parsePatternSegments(raw: string, label: string): string[] {
+  const t = raw.trim();
+  const err = (msg: string) => new Error(`${label} ${msg}`);
+  if (!t) throw err("is required.");
+  if (t.length > 512) throw err("exceeds maximum length of 512 characters.");
+  const segs = t.split(",").map((s) => s.trim());
+  for (const seg of segs) {
+    if (!seg || seg.length > 255)
+      throw err("contains an empty or overly long index segment.");
+    if (seg.includes("..") || !INDEX_PATTERN_REGEX.test(seg))
+      throw err(
+        'contains disallowed characters; only letters, digits, *, ., _, ,, and - are allowed without "..".',
+      );
+    if (/^[-_.]/.test(seg))
+      throw err(`segment "${seg}" must not start with "-", "_", or ".".`);
+  }
+  return segs;
+}
+
+function matchesWildcard(pat: string, text: string): boolean {
+  let pi = 0;
+  let ci = 0;
+  let star = -1;
+  let back = 0;
+  while (ci < text.length) {
+    if (pat[pi] === "*") {
+      star = pi++;
+      back = ci;
+    } else if (pat[pi] === text[ci]) {
+      pi++;
+      ci++;
+    } else if (star !== -1) {
+      pi = star + 1;
+      ci = ++back;
+    } else return false;
+  }
+  while (pat[pi] === "*") pi++;
+  return pi === pat.length;
+}
+
+function readConfiguredPatterns(value: unknown): string[] {
+  if (value == null) return [];
+  if (typeof value === "string") return p.readDelimitedStringArray(value);
+  if (!Array.isArray(value))
+    throw new Error(
+      "Configured indexPatterns must be an array of index pattern strings.",
+    );
+  if (value.some((item) => typeof item !== "string"))
+    throw new Error(
+      "Configured indexPatterns must contain only non-empty strings.",
+    );
+  return p.readStringArray(value);
+}
+
+const collectConfigured = (list: readonly string[]) =>
+  list.flatMap((e) =>
+    parsePatternSegments(e, "Configured indexPatterns entry"),
+  );
+const isVulnSeg = (s: string) => s.trim().startsWith(VULN_PREFIX);
+const isVulnOnly = (pat: string) =>
+  pat.length > 0 && pat.split(",").every(isVulnSeg);
+
+export function resolveWazuhCredentials(auth: Record<string, unknown>) {
+  const user = p.requireString(auth.indexUsername, "indexUsername");
+  if (user.includes(":") || hasControlChar(user))
     throw new Error(
       "indexUsername must not contain colons or control characters.",
     );
-  }
-  return username;
+  const allowHttp = p.readOptionalBoolean(auth.allowInsecureHttp) === true;
+  return {
+    indexUrl: resolveWazuhIndexUrl(auth.indexUrl, allowHttp),
+    indexUsername: user,
+    indexPassword: p.requireString(auth.indexPassword, "indexPassword"),
+    configuredPatterns: readConfiguredPatterns(auth.indexPatterns),
+  };
 }
 
-function assertValidIndexSegment(segment: string, label: string): void {
-  if (segment.length === 0 || segment.length > MAX_INDEX_SEGMENT_LENGTH) {
-    throw new Error(`${label} contains an empty or overly long index segment.`);
-  }
-  if (segment.includes("..") || !INDEX_PATTERN_REGEX.test(segment)) {
-    throw new Error(
-      `${label} contains disallowed characters; only letters, digits, *, ., _, ,, and - are allowed without "..".`,
-    );
-  }
-  const firstChar = segment.charAt(0);
-  if (firstChar === "-" || firstChar === "_" || firstChar === ".") {
-    throw new Error(
-      `${label} segment "${segment}" must not start with "-", "_", or ".".`,
-    );
-  }
-}
-
-function assertSafeIndexPatternSyntax(
-  rawPattern: string,
-  label: string,
-): string[] {
-  const trimmed = rawPattern.trim();
-  if (trimmed.length === 0) {
-    throw new Error(`${label} is required.`);
-  }
-  if (trimmed.length > MAX_INDEX_PATTERN_LENGTH) {
-    throw new Error(
-      `${label} exceeds maximum length of ${String(MAX_INDEX_PATTERN_LENGTH)} characters.`,
-    );
-  }
-
-  const segments = trimmed.split(",").map((segment) => segment.trim());
-  for (const segment of segments) {
-    assertValidIndexSegment(segment, label);
-  }
-  return segments;
-}
-
-function matchesWildcardPattern(pattern: string, candidate: string): boolean {
-  let patternIndex = 0;
-  let candidateIndex = 0;
-  let lastStarIndex = -1;
-  let backtrackCandidateIndex = 0;
-
-  while (candidateIndex < candidate.length) {
-    if (patternIndex < pattern.length && pattern[patternIndex] === "*") {
-      lastStarIndex = patternIndex;
-      patternIndex += 1;
-      backtrackCandidateIndex = candidateIndex;
-    } else if (
-      patternIndex < pattern.length &&
-      pattern[patternIndex] === candidate[candidateIndex]
-    ) {
-      patternIndex += 1;
-      candidateIndex += 1;
-    } else if (lastStarIndex !== -1) {
-      patternIndex = lastStarIndex + 1;
-      backtrackCandidateIndex += 1;
-      candidateIndex = backtrackCandidateIndex;
-    } else {
-      return false;
-    }
-  }
-
-  while (patternIndex < pattern.length && pattern[patternIndex] === "*") {
-    patternIndex += 1;
-  }
-
-  return patternIndex === pattern.length;
-}
-
-export function readConfiguredIndexPatterns(value: unknown): string[] {
-  if (value === undefined || value === null) {
-    return [];
-  }
-  if (Array.isArray(value)) {
-    const patterns: string[] = [];
-    for (const item of value) {
-      if (typeof item !== "string") {
-        throw new Error(
-          "Configured indexPatterns must contain only non-empty strings.",
-        );
-      }
-      const normalized = item.trim();
-      if (normalized.length > 0) {
-        patterns.push(normalized);
-      }
-    }
-    return patterns;
-  }
-  if (typeof value === "string") {
-    return readStringArray(value.split(/[,\n]/));
-  }
-  throw new Error(
-    "Configured indexPatterns must be an array of index pattern strings.",
-  );
-}
-
-export function collectConfiguredPatternSegments(
-  configuredPatterns: readonly string[],
-): string[] {
-  const allowed: string[] = [];
-  for (const entry of configuredPatterns) {
-    const segments = assertSafeIndexPatternSyntax(
-      entry,
-      "Configured indexPatterns entry",
-    );
-    allowed.push(...segments);
-  }
-  return allowed;
-}
-
-export function validateIndexPattern(
-  rawPattern: string,
-  configuredPatterns: readonly string[],
-): string {
-  const requestedSegments = assertSafeIndexPatternSyntax(
-    rawPattern,
-    "Wazuh indexPattern",
-  );
-  const normalized = requestedSegments.join(",");
-
-  if (configuredPatterns.length > 0) {
-    const allowedSegments =
-      collectConfiguredPatternSegments(configuredPatterns);
-    for (const segment of requestedSegments) {
-      const permitted = allowedSegments.some((allowed) =>
-        matchesWildcardPattern(allowed, segment),
+export function validateIndexPattern(raw: string, cfg: readonly string[]) {
+  const req = parsePatternSegments(raw, "Wazuh indexPattern");
+  const norm = req.join(",");
+  if (cfg.length > 0) {
+    const allowed = collectConfigured(cfg);
+    if (!req.every((s) => allowed.some((pat) => matchesWildcard(pat, s))))
+      throw new Error(
+        `Wazuh indexPattern "${norm}" is not permitted by configured indexPatterns.`,
       );
-      if (!permitted) {
-        throw new Error(
-          `Wazuh indexPattern "${normalized}" is not permitted by configured indexPatterns.`,
-        );
-      }
-    }
   }
-
-  return normalized;
+  return norm;
 }
 
-export function buildWazuhSearchUrl(
-  indexUrl: string,
-  indexPattern: string,
-): string {
-  const encodedPattern = indexPattern
-    .split(",")
-    .map((segment) => encodeURIComponent(segment))
-    .join(",");
-  const candidate = `${indexUrl}/${encodedPattern}/_search`;
-  const parsed = new URL(candidate);
-  if (
-    parsed.search.length > 0 ||
-    parsed.hash.length > 0 ||
-    !parsed.pathname.endsWith("/_search")
-  ) {
+export function readVulnIndexPattern(
+  cfg: readonly string[],
+  input: Record<string, unknown>,
+) {
+  const segs = cfg.length > 0 ? collectConfigured(cfg) : [];
+  const fb = segs.find(isVulnOnly) ?? VULN_PAT;
+  const safe = validateIndexPattern(p.readString(input.indexPattern, fb), []);
+  if (!isVulnOnly(safe))
+    throw new Error(
+      `Wazuh vulnerability queries read ${VULN_PAT} indexes only.`,
+    );
+  try {
+    return validateIndexPattern(safe, cfg);
+  } catch (cause) {
+    throw new Error(
+      `Wazuh indexPattern "${safe}" is not permitted by configured indexPatterns; add "${VULN_PAT}" to indexPatterns to enable vulnerability queries.`,
+      { cause },
+    );
+  }
+}
+
+export function buildWazuhSearchUrl(indexUrl: string, pattern: string): string {
+  const enc = pattern.split(",").map(encodeURIComponent).join(",");
+  const url = `${indexUrl}/${enc}/_search`;
+  const parsed = new URL(url);
+  if (parsed.search || parsed.hash || !parsed.pathname.endsWith("/_search"))
     throw new Error("Constructed Wazuh search URL failed safety validation.");
-  }
-  return candidate;
+  return url;
 }
 
-export function hasVulnerabilityStateIndex(indexPattern: string): boolean {
-  return indexPattern
-    .split(",")
-    .some((pattern) =>
-      pattern.trim().startsWith(WAZUH_VULNERABILITY_INDEX_PREFIX),
-    );
+export function hasVulnIndex(pattern: string): boolean {
+  return pattern.split(",").some(isVulnSeg);
 }
 
-export function isVulnerabilityStateIndexOnly(indexPattern: string): boolean {
-  const segments = indexPattern.split(",").map((segment) => segment.trim());
-  return (
-    segments.length > 0 &&
-    segments.every((segment) =>
-      segment.startsWith(WAZUH_VULNERABILITY_INDEX_PREFIX),
-    )
-  );
-}
-
-export function escapeWildcardValue(value: string): string {
-  return value.replace(/[\\*?]/g, "\\$&");
-}
-
-export function validateAgentFilter(
-  value: unknown,
-  fieldName: string,
-): string | undefined {
-  const raw = readOptionalString(value);
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (raw.length > MAX_FILTER_LENGTH) {
+export function assertText(
+  val: string,
+  label: string,
+  max: number,
+  ws = false,
+) {
+  if (val.length > max)
     throw new Error(
-      `Wazuh ${fieldName} filter exceeds maximum length of ${String(MAX_FILTER_LENGTH)} characters.`,
+      `${label} exceeds maximum length of ${String(max)} characters.`,
     );
-  }
-  if (hasControlCharacter(raw)) {
-    throw new Error(
-      `Wazuh ${fieldName} filter must not contain control characters.`,
-    );
-  }
-  return raw.toLowerCase();
+  if (hasControlChar(val, ws))
+    throw new Error(`${label} must not contain control characters.`);
+  return val;
 }
 
-export function validateSearchQuery(value: unknown): string {
-  const query = readString(value, "*");
-  if (query.length > MAX_QUERY_LENGTH) {
-    throw new Error(
-      `Wazuh query exceeds maximum length of ${String(MAX_QUERY_LENGTH)} characters.`,
-    );
-  }
-  if (hasControlCharacter(query, true)) {
-    throw new Error("Wazuh query must not contain control characters.");
-  }
-  return query;
-}
-
-export function readOptionalIsoTimestamp(value: unknown): string | null {
-  const parsed = parseIsoDate(value);
-  return parsed === undefined ? null : parsed.toISOString();
-}
-
-export function readPositiveInteger(value: unknown, fallback: number): number {
-  if (typeof value === "number" && Number.isInteger(value) && value > 0) {
-    return value;
-  }
-  return fallback;
-}
-
-export function readNonNegativeInteger(
-  value: unknown,
-  fallback: number,
-): number {
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0) {
-    return value;
-  }
-  return fallback;
-}
-
-export function readList(value: unknown): string[] {
-  if (Array.isArray(value)) {
-    return readStringArray(value);
-  }
-  if (typeof value === "string") {
-    return readStringArray(value.split(/[,\n]/));
-  }
-  return [];
+export function readInt(val: unknown, min: number, fb: number): number {
+  if (typeof val === "number" && Number.isInteger(val) && val >= min)
+    return val;
+  return fb;
 }
