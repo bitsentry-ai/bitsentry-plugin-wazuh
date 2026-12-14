@@ -1,105 +1,61 @@
 import { X509Certificate } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fs } from "node:fs";
 import { open } from "node:fs/promises";
-import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import type { IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
 import path from "node:path";
-import type { DesktopPluginOperationContext } from "@bitsentry/plugin-sdk";
-import {
-  DEFAULT_HTTP_TIMEOUT_MS,
-  DEFAULT_MAX_BODY_BYTES,
-  fetchJson,
-} from "@bitsentry/plugin-sdk/http";
-import {
-  isPlainRecord,
-  readOptionalString,
-} from "@bitsentry/plugin-sdk/parsers";
+import { Readable, addAbortSignal } from "node:stream";
+import type { DesktopPluginCodeActionContext } from "@bitsentry/plugin-sdk";
+import { fetchJson } from "@bitsentry/plugin-sdk/http";
+import * as p from "@bitsentry/plugin-sdk/parsers";
+import { buildWazuhSearchUrl, type WazuhCredentials } from "./validation.js";
 
 const INITIAL_GLOBAL_FETCH = globalThis.fetch;
 const MAX_CA_CERT_BYTES = 1_048_576;
-const MAX_ERROR_CAUSE_DEPTH = 8;
-const PEM_CERT_BLOCK_REGEX =
+const PEM_CERT_RE =
   /-----BEGIN CERTIFICATE-----[\r\n]+[\s\S]+?[\r\n]+-----END CERTIFICATE-----/g;
-const EMPTY_BODY_STATUSES = new Set([204, 205, 304]);
+const TLS_CODES =
+  "CERT_HAS_EXPIRED CERT_NOT_YET_VALID DEPTH_ZERO_SELF_SIGNED_CERT ERR_TLS_CERT_ALTNAME_INVALID SELF_SIGNED_CERT_IN_CHAIN UNABLE_TO_GET_ISSUER_CERT UNABLE_TO_GET_ISSUER_CERT_LOCALLY UNABLE_TO_VERIFY_LEAF_SIGNATURE";
+const NET_ERRORS: readonly [string, string][] = [
+  ["connection timed out", "UND_ERR_CONNECT_TIMEOUT ETIMEDOUT"],
+  ["connection refused", "ECONNREFUSED"],
+  ["connection reset", "ECONNRESET"],
+  ["DNS lookup failed", "ENOTFOUND EAI_AGAIN"],
+  ["TLS certificate rejected", TLS_CODES],
+];
 
-const ERROR_CODE_DESCRIPTIONS = new Map<string, string>([
-  ["UND_ERR_CONNECT_TIMEOUT", "connection timed out"],
-  ["ETIMEDOUT", "connection timed out"],
-  ["ECONNREFUSED", "connection refused"],
-  ["ECONNRESET", "connection reset"],
-  ["ENOTFOUND", "DNS lookup failed"],
-  ["EAI_AGAIN", "DNS lookup failed"],
-  ["CERT_HAS_EXPIRED", "TLS certificate rejected"],
-  ["CERT_NOT_YET_VALID", "TLS certificate rejected"],
-  ["DEPTH_ZERO_SELF_SIGNED_CERT", "TLS certificate rejected"],
-  ["ERR_TLS_CERT_ALTNAME_INVALID", "TLS certificate rejected"],
-  ["SELF_SIGNED_CERT_IN_CHAIN", "TLS certificate rejected"],
-  ["UNABLE_TO_GET_ISSUER_CERT", "TLS certificate rejected"],
-  ["UNABLE_TO_GET_ISSUER_CERT_LOCALLY", "TLS certificate rejected"],
-  ["UNABLE_TO_VERIFY_LEAF_SIGNATURE", "TLS certificate rejected"],
-]);
-
-function readErrorCode(
-  value: unknown,
-  seen = new Set<unknown>(),
-  depth = 0,
-): string | undefined {
-  if (depth >= MAX_ERROR_CAUSE_DEPTH || value === null || value === undefined) {
-    return undefined;
-  }
-  if (seen.has(value)) {
-    return undefined;
-  }
-  seen.add(value);
-  if (value instanceof Error) {
-    if (
-      "code" in value &&
-      typeof value.code === "string" &&
-      value.code.length > 0
-    ) {
-      return value.code;
+function describeNetworkError(cause: unknown): string | undefined {
+  const seen = new Set<unknown>();
+  for (let cur = cause, i = 0; i < 8 && cur != null && !seen.has(cur); i += 1) {
+    seen.add(cur);
+    const rec = cur instanceof Error ? cur : p.readOptionalRecord(cur);
+    if (rec === undefined) return undefined;
+    if ("code" in rec && typeof rec.code === "string" && rec.code.length > 0) {
+      const code = rec.code;
+      const desc = NET_ERRORS.find(([, c]) => c.split(" ").includes(code))?.[0];
+      return desc === undefined ? undefined : `${desc} (${code})`;
     }
-    return readErrorCode(value.cause, seen, depth + 1);
-  }
-  if (isPlainRecord(value)) {
-    if (typeof value.code === "string" && value.code.length > 0) {
-      return value.code;
-    }
-    return readErrorCode(value.cause, seen, depth + 1);
+    cur = rec.cause;
   }
   return undefined;
 }
 
-function describeNetworkError(cause: unknown): string | undefined {
-  const code = readErrorCode(cause);
-  if (code === undefined) {
-    return undefined;
-  }
-  const description = ERROR_CODE_DESCRIPTIONS.get(code);
-  if (description === undefined) {
-    return undefined;
-  }
-  return `${description} (${code})`;
-}
+const maxCaErr = (f: string) =>
+  new Error(
+    `${f} exceeds maximum allowed size of ${String(MAX_CA_CERT_BYTES)} bytes.`,
+  );
 
-function assertValidCaPem(pem: string, fieldName: string): string {
-  if (Buffer.byteLength(pem, "utf8") > MAX_CA_CERT_BYTES) {
-    throw new Error(
-      `${fieldName} exceeds maximum allowed size of ${String(MAX_CA_CERT_BYTES)} bytes.`,
-    );
-  }
-  const blocks = pem.match(PEM_CERT_BLOCK_REGEX);
-  if (blocks === null || blocks.length === 0) {
-    throw new Error(
-      `${fieldName} must contain a PEM-encoded X.509 certificate.`,
-    );
-  }
+function assertValidCaPem(pem: string, field: string): string {
+  if (Buffer.byteLength(pem, "utf8") > MAX_CA_CERT_BYTES) throw maxCaErr(field);
+  const blocks = pem.match(PEM_CERT_RE);
+  if (!blocks?.length)
+    throw new Error(`${field} must contain a PEM-encoded X.509 certificate.`);
   for (const block of blocks) {
     try {
       new X509Certificate(block);
     } catch (cause) {
       throw new Error(
-        `${fieldName} contains an invalid PEM-encoded X.509 certificate.`,
+        `${field} contains an invalid PEM-encoded X.509 certificate.`,
         { cause },
       );
     }
@@ -107,55 +63,30 @@ function assertValidCaPem(pem: string, fieldName: string): string {
   return pem;
 }
 
-async function openCaFileNonBlocking(filePath: string) {
-  const nonBlockFlag =
-    typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
-  try {
-    return await open(filePath, fsConstants.O_RDONLY | nonBlockFlag);
-  } catch (cause) {
-    throw new Error("Could not open the CA certificate file.", { cause });
-  }
-}
-
 async function readCaCertFile(filePath: string): Promise<string> {
-  if (!path.isAbsolute(filePath)) {
+  if (!path.isAbsolute(filePath))
     throw new Error("caCertPath must be an absolute file path.");
-  }
-  const handle = await openCaFileNonBlocking(filePath);
+  const nb = typeof fs.O_NONBLOCK === "number" ? fs.O_NONBLOCK : 0;
+  const handle = await open(filePath, fs.O_RDONLY | nb).catch(
+    (cause: unknown) => {
+      throw new Error("Could not open the CA certificate file.", { cause });
+    },
+  );
   try {
     const info = await handle.stat();
-    if (!info.isFile()) {
+    if (!info.isFile())
       throw new Error("caCertPath must point to a regular certificate file.");
+    if (info.size > MAX_CA_CERT_BYTES) throw maxCaErr("caCertPath");
+    const buf = Buffer.alloc(info.size + 1);
+    let off = 0;
+    while (off < buf.length) {
+      const { bytesRead } = await handle.read(buf, off, buf.length - off, off);
+      if (bytesRead === 0) break;
+      off += bytesRead;
     }
-    if (info.size > MAX_CA_CERT_BYTES) {
-      throw new Error(
-        `caCertPath exceeds maximum allowed size of ${String(MAX_CA_CERT_BYTES)} bytes.`,
-      );
-    }
-
-    const bufferSize = Math.min(info.size, MAX_CA_CERT_BYTES) + 1;
-    const buffer = Buffer.alloc(bufferSize);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(
-        buffer,
-        offset,
-        buffer.length - offset,
-        offset,
-      );
-      if (bytesRead === 0) {
-        break;
-      }
-      offset += bytesRead;
-    }
-    if (offset > MAX_CA_CERT_BYTES) {
-      throw new Error(
-        `caCertPath exceeds maximum allowed size of ${String(MAX_CA_CERT_BYTES)} bytes.`,
-      );
-    }
-
+    if (off > MAX_CA_CERT_BYTES) throw maxCaErr("caCertPath");
     return assertValidCaPem(
-      buffer.subarray(0, offset).toString("utf8"),
+      buf.subarray(0, off).toString("utf8"),
       "caCertPath",
     );
   } finally {
@@ -163,324 +94,126 @@ async function readCaCertFile(filePath: string): Promise<string> {
   }
 }
 
-export async function resolveCustomCaCertificates(
-  auth: Record<string, unknown>,
-  indexUrl: string,
-): Promise<string[] | undefined> {
-  const caCertPem = readOptionalString(auth.caCertPem);
-  const caCertPath = readOptionalString(auth.caCertPath);
-  if (caCertPem === undefined && caCertPath === undefined) {
-    return undefined;
-  }
-  if (globalThis.fetch !== INITIAL_GLOBAL_FETCH) {
+async function resolveCustomCa(auth: Record<string, unknown>, url: string) {
+  const pem = p.readOptionalString(auth.caCertPem);
+  const file = p.readOptionalString(auth.caCertPath);
+  if (pem === undefined && file === undefined) return undefined;
+  if (globalThis.fetch !== INITIAL_GLOBAL_FETCH)
     throw new Error(
       "Custom CA certificates (caCertPem/caCertPath) are not supported when a host-managed fetch transport is active.",
     );
-  }
-  if (!indexUrl.startsWith("https://")) {
+  if (!url.startsWith("https://"))
     throw new Error(
       "Custom CA certificates (caCertPem/caCertPath) require an https:// Wazuh index URL.",
     );
-  }
-
-  const certificates: string[] = [];
-  if (caCertPem !== undefined) {
-    certificates.push(assertValidCaPem(caCertPem, "caCertPem"));
-  }
-  if (caCertPath !== undefined) {
-    certificates.push(await readCaCertFile(caCertPath));
-  }
-  return certificates;
+  const certs: string[] = [];
+  if (pem !== undefined) certs.push(assertValidCaPem(pem, "caCertPem"));
+  if (file !== undefined) certs.push(await readCaCertFile(file));
+  return certs;
 }
 
-function toResponseHeaders(raw: IncomingHttpHeaders): Headers {
-  const headers = new Headers();
-  for (const [key, value] of Object.entries(raw)) {
-    if (typeof value === "string") {
-      headers.append(key, value);
-    } else if (Array.isArray(value)) {
-      for (const entry of value) {
-        headers.append(key, entry);
-      }
-    }
-  }
-  return headers;
-}
-
-function toAbortReason(signal: AbortSignal | null | undefined): Error {
-  if (signal?.reason instanceof Error) {
-    return signal.reason;
-  }
-  return new DOMException("The operation was aborted.", "AbortError");
-}
-
-function chunkToUint8Array(chunk: Buffer | string): Uint8Array {
-  if (typeof chunk === "string") {
-    return Buffer.from(chunk, "utf8");
-  }
-  return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-}
-
-function incomingMessageToStream(
-  res: IncomingMessage,
-  signal: AbortSignal | null | undefined,
-): ReadableStream<Uint8Array> {
-  let settled = false;
-  let detachAbort: () => void = () => undefined;
-
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      const closeOnce = () => {
-        if (!settled) {
-          settled = true;
-          detachAbort();
-          controller.close();
-        }
-      };
-      const errorOnce = (error: unknown) => {
-        if (!settled) {
-          settled = true;
-          detachAbort();
-          controller.error(error);
-        }
-      };
-      const onAbort = () => {
-        const reason = toAbortReason(signal);
-        res.destroy(reason);
-        errorOnce(reason);
-      };
-      if (signal !== undefined && signal !== null) {
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-        detachAbort = () => {
-          signal.removeEventListener("abort", onAbort);
-        };
-      }
-      res.on("data", (chunk: Buffer | string) => {
-        if (settled) {
-          return;
-        }
-        controller.enqueue(chunkToUint8Array(chunk));
-        if (controller.desiredSize !== null && controller.desiredSize <= 0) {
-          res.pause();
-        }
-      });
-      res.on("end", closeOnce);
-      res.on("error", errorOnce);
-      res.on("close", () => {
-        if (settled) {
-          return;
-        }
-        if (res.complete) {
-          closeOnce();
-        } else {
-          errorOnce(new Error("Response stream closed prematurely."));
-        }
-      });
-    },
-    pull() {
-      res.resume();
-    },
-    cancel() {
-      settled = true;
-      detachAbort();
-      res.destroy();
-    },
-  });
-}
-
-function resolveFetchUrl(input: string | URL | Request): URL {
-  if (typeof input === "string") {
-    return new URL(input);
-  }
-  if (input instanceof URL) {
-    return input;
-  }
-  return new URL(input.url);
-}
-
-function writeRequestBody(
-  req: ReturnType<typeof httpsRequest>,
-  body: BodyInit | null | undefined,
-): void {
-  if (body === undefined || body === null) {
-    req.end();
-    return;
-  }
-  if (typeof body === "string") {
-    req.end(body, "utf8");
-    return;
-  }
-  if (body instanceof Uint8Array) {
-    req.end(body);
-    return;
-  }
-  req.destroy(
-    new TypeError("Unsupported request body type for custom CA fetch."),
-  );
-}
-
-function buildCustomCaResponse(
-  res: IncomingMessage,
-  signal: AbortSignal | undefined,
-): Response {
+function toWebResponse(res: IncomingMessage, signal?: AbortSignal): Response {
   const status = res.statusCode ?? 502;
-  if (status < 200 || status > 599) {
+  if (status < 200 || status > 599)
     throw new Error(
       `Wazuh indexer returned an unsupported HTTP status code (${String(status)}).`,
     );
-  }
-  const statusText = res.statusMessage ?? "";
-  const responseHeaders = toResponseHeaders(res.headers);
-  if (EMPTY_BODY_STATUSES.has(status)) {
+  const headers = new Headers();
+  for (let i = 0; i + 1 < res.rawHeaders.length; i += 2)
+    headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+  const init = { status, statusText: res.statusMessage ?? "", headers };
+  if (status === 204 || status === 205 || status === 304) {
     res.resume();
-    return new Response(null, { status, statusText, headers: responseHeaders });
+    return new Response(null, init);
   }
-  const body = incomingMessageToStream(res, signal);
-  return new Response(body, { status, statusText, headers: responseHeaders });
+  const body = Readable.toWeb(res);
+  if (!(body instanceof ReadableStream))
+    throw new Error("Unexpected response stream from Wazuh indexer.");
+  if (signal !== undefined) addAbortSignal(signal, res);
+  return new Response(body, init);
 }
 
-function createCustomCaFetch(caCertificates: readonly string[]): typeof fetch {
+function createCustomCaFetch(ca: readonly string[]): typeof fetch {
   return (input, init) =>
     new Promise<Response>((resolve, reject) => {
-      const targetUrl = resolveFetchUrl(input);
-      if (targetUrl.protocol !== "https:") {
+      const url = new URL(input instanceof Request ? input.url : input);
+      if (url.protocol !== "https:") {
         reject(new Error("Custom CA transport supports https:// URLs only."));
         return;
       }
-
-      const headers: Record<string, string> = {};
-      new Headers(init?.headers).forEach((value, key) => {
-        headers[key] = value;
-      });
-
       const signal = init?.signal ?? undefined;
       const req = httpsRequest(
-        targetUrl,
+        url,
         {
           method: init?.method ?? "GET",
-          headers,
-          ca: [...caCertificates],
+          headers: Object.fromEntries(new Headers(init?.headers)),
+          ca: [...ca],
           rejectUnauthorized: true,
           agent: false,
           signal,
         },
         (res) => {
           try {
-            resolve(buildCustomCaResponse(res, signal));
-          } catch (error) {
+            resolve(toWebResponse(res, signal));
+          } catch (err) {
             res.destroy();
-            if (error instanceof Error) {
-              reject(error);
-              return;
-            }
-            reject(new Error("Invalid HTTP response from Wazuh indexer."));
+            if (err instanceof Error) reject(err);
+            else reject(new Error("Invalid HTTP response from Wazuh indexer."));
           }
         },
       );
-
       req.on("error", reject);
-      writeRequestBody(req, init?.body);
+      const b = init?.body;
+      if (b == null) req.end();
+      else if (typeof b === "string") req.end(b, "utf8");
+      else if (b instanceof Uint8Array) req.end(b);
+      else req.destroy(new TypeError("Unsupported request body type."));
     });
 }
 
-function buildHttpError(
-  request: WazuhSearchRequest,
-  status: number,
-  errorText: string,
-): Error {
-  if (status === 401 || status === 403) {
-    return new Error(
-      `${request.operation} failed with status ${String(status)}: the index user was rejected.`,
-    );
-  }
-  if (status === 404) {
-    return new Error(
-      `${request.operation} failed with status 404: no index matches ${request.indexPattern} (${errorText})`,
-    );
-  }
-  if (status >= 200 && status < 300) {
-    return new Error(
-      `${request.operation} failed with status ${String(status)}: ${errorText}`,
-    );
-  }
-  return new Error(
-    `${request.operation} failed with status ${String(status)}: the search failed (${errorText})`,
-  );
-}
-
-export type WazuhSearchRequest = {
-  operation: string;
-  searchUrl: string;
-  indexPattern: string;
-  username: string;
-  password: string;
-  body: Record<string, unknown>;
-  operationContext: DesktopPluginOperationContext | undefined;
-  caCertificates: readonly string[] | undefined;
-};
-
 export async function postWazuhSearch(
-  request: WazuhSearchRequest,
+  ctx: DesktopPluginCodeActionContext,
+  kind: "alert" | "vulnerability",
+  pat: string,
+  creds: WazuhCredentials,
+  body: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
-  const credentials = Buffer.from(
-    `${request.username}:${request.password}`,
-  ).toString("base64");
-  let baseFetch: typeof fetch = globalThis.fetch;
-  if (request.caCertificates !== undefined) {
-    baseFetch = createCustomCaFetch(request.caCertificates);
-  }
-
-  let lastNetworkError: unknown;
-  const wrappedFetch: typeof fetch = async (input, init) => {
-    try {
-      return await baseFetch(input, init);
-    } catch (error) {
-      lastNetworkError = error;
-      throw error;
-    }
-  };
-
-  const result = await fetchJson(request.searchUrl, {
+  const { indexUrl, indexUsername: user, indexPassword: pass } = creds;
+  const op = `Wazuh ${kind} search to ${indexUrl}`;
+  const url = buildWazuhSearchUrl(indexUrl, pat);
+  const caCerts = await resolveCustomCa(ctx.auth, indexUrl);
+  const basic = Buffer.from(`${user}:${pass}`).toString("base64");
+  const baseFetch = caCerts ? createCustomCaFetch(caCerts) : globalThis.fetch;
+  let lastErr: unknown;
+  const res = await fetchJson(url, {
     method: "POST",
-    headers: {
-      Authorization: `Basic ${credentials}`,
-      "Content-Type": "application/json",
-    },
-    jsonBody: request.body,
-    operation: request.operationContext,
-    timeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
-    maxBytes: DEFAULT_MAX_BODY_BYTES,
-    secrets: [request.password, credentials, request.username],
-    fetchFn: wrappedFetch,
-    label: request.operation,
+    headers: { Authorization: `Basic ${basic}` },
+    jsonBody: body,
+    operation: ctx.operation,
+    secrets: [pass, basic, user],
+    fetchFn: (u, i) =>
+      baseFetch(u, i).catch((err: unknown) => {
+        lastErr = err;
+        throw err;
+      }),
+    label: op,
   });
-
-  if (!result.ok) {
-    if (result.status === 0) {
-      if (result.timedOut === true) {
-        throw new Error(`${request.operation} timed out.`);
-      }
-      const networkReason = describeNetworkError(lastNetworkError);
-      if (networkReason !== undefined) {
-        throw new Error(`${request.operation} failed: ${networkReason}`, {
-          cause: lastNetworkError,
-        });
-      }
-      throw new Error(`${request.operation} failed: ${result.error}`);
+  if (!res.ok) {
+    const s = res.status;
+    if (s !== 0) {
+      let msg = `the search failed (${res.error})`;
+      if (s === 401 || s === 403) msg = "the index user was rejected.";
+      else if (s === 404) msg = `no index matches ${pat} (${res.error})`;
+      else if (s >= 200 && s < 300) msg = res.error;
+      throw new Error(`${op} failed with status ${String(s)}: ${msg}`);
     }
-
-    throw buildHttpError(request, result.status, result.error);
+    if (res.timedOut === true) throw new Error(`${op} timed out.`);
+    const reason = describeNetworkError(lastErr);
+    if (reason !== undefined)
+      throw new Error(`${op} failed: ${reason}`, { cause: lastErr });
+    throw new Error(`${op} failed: ${res.error}`);
   }
-
-  if (!isPlainRecord(result.data)) {
-    throw new Error(
-      `${request.operation} returned an unexpected non-object JSON response.`,
-    );
-  }
-
-  return result.data;
+  if (!p.isPlainRecord(res.data))
+    throw new Error(`${op} returned an unexpected non-object JSON response.`);
+  return res.data;
 }
