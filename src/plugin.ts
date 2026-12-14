@@ -21,9 +21,11 @@ import { postWazuhSearch, resolveCustomCaCertificates } from "./http.js";
 import {
   VULNERABILITY_STATE_PATTERN,
   buildWazuhSearchUrl,
+  collectConfiguredPatternSegments,
   escapeWildcardValue,
   hasVulnerabilityStateIndex,
   isVulnerabilityStateIndexOnly,
+  readConfiguredIndexPatterns,
   readList,
   readNonNegativeInteger,
   readOptionalBoolean,
@@ -355,7 +357,7 @@ function mapAlertToIssue(
   const agentName = readString(agent?.name);
   const managerName = readString(manager?.name);
   const location = readString(source?.location);
-  const culprit = location || agentName || null;
+  const culprit = agentName || location || null;
 
   return {
     id: externalId,
@@ -431,7 +433,6 @@ function buildQuery(
     must.push({
       query_string: {
         query,
-        allow_leading_wildcard: false,
         max_determinized_states: 10_000,
       },
     });
@@ -544,7 +545,11 @@ function readAlertPagination(
   usesCursor: boolean;
 } {
   if (hasVulnerabilityStateIndex(indexPattern)) {
-    if (input.cursor !== undefined) {
+    if (
+      input.cursor !== undefined &&
+      input.cursor !== null &&
+      input.cursor !== ""
+    ) {
       throw new Error(
         "Wazuh cursor is not supported for vulnerability state indexes; restart pagination without a cursor.",
       );
@@ -580,7 +585,7 @@ function resolveWazuhCredentials(auth: Record<string, unknown>): {
   const indexUrl = resolveWazuhIndexUrl(auth.indexUrl, allowInsecureHttp);
   const indexUsername = validateWazuhUsername(auth.indexUsername);
   const indexPassword = requireString(auth.indexPassword, "indexPassword");
-  const configuredPatterns = readStringArray(auth.indexPatterns);
+  const configuredPatterns = readConfiguredIndexPatterns(auth.indexPatterns);
   return { indexUrl, indexUsername, indexPassword, configuredPatterns };
 }
 
@@ -773,8 +778,12 @@ function readVulnerabilityIndexPattern(
   configuredPatterns: readonly string[],
   input: Record<string, unknown>,
 ): string {
+  let configuredSegments: string[] = [];
+  if (configuredPatterns.length > 0) {
+    configuredSegments = collectConfiguredPatternSegments(configuredPatterns);
+  }
   const fallback =
-    configuredPatterns.find(isVulnerabilityStateIndexOnly) ??
+    configuredSegments.find(isVulnerabilityStateIndexOnly) ??
     VULNERABILITY_STATE_PATTERN;
   const rawPattern = readString(input.indexPattern, fallback);
   const safeSyntax = validateIndexPattern(rawPattern, []);
@@ -783,7 +792,14 @@ function readVulnerabilityIndexPattern(
       `Wazuh vulnerability queries read ${VULNERABILITY_STATE_PATTERN} indexes only.`,
     );
   }
-  return validateIndexPattern(safeSyntax, configuredPatterns);
+  try {
+    return validateIndexPattern(safeSyntax, configuredPatterns);
+  } catch (cause) {
+    throw new Error(
+      `Wazuh indexPattern "${safeSyntax}" is not permitted by configured indexPatterns; add "${VULNERABILITY_STATE_PATTERN}" to indexPatterns to enable vulnerability queries.`,
+      { cause },
+    );
+  }
 }
 
 async function searchVulnerabilityStates(
@@ -1021,11 +1037,15 @@ async function listVulnerabilities(
       `More findings available from offset ${String(offset + findings.length)}.`,
     );
   }
+  let showingLine = `Showing 0 of ${String(total)}`;
+  if (findings.length > 0) {
+    showingLine = `Showing ${String(offset + 1)}-${String(offset + findings.length)} of ${String(total)}`;
+  }
   const output = [
     "Wazuh vulnerability findings",
     `Index: ${indexPattern}`,
     `Filters: ${formatFilters(applied)}`,
-    `Showing ${String(offset + 1)}-${String(offset + findings.length)} of ${String(total)}`,
+    showingLine,
     ...findings.slice(0, 20).map(formatFindingSummaryLine),
     ...moreLines,
   ].join("\n");
@@ -1109,7 +1129,8 @@ const VULNERABILITY_FILTER_FIELDS = [
     label: "Index pattern",
     type: "string",
     required: false,
-    defaultValue: VULNERABILITY_STATE_PATTERN,
+    placeholder: VULNERABILITY_STATE_PATTERN,
+    description: `Defaults to the configured vulnerability pattern or ${VULNERABILITY_STATE_PATTERN}.`,
   },
 ] as const;
 
@@ -1248,7 +1269,9 @@ const plugin: DesktopCodePlugin = {
           label: "Index pattern",
           type: "string",
           required: false,
-          defaultValue: "wazuh-alerts-*",
+          placeholder: "wazuh-alerts-*",
+          description:
+            "Defaults to the first configured index pattern or wazuh-alerts-*.",
         },
         {
           key: "limit",
@@ -1321,7 +1344,9 @@ const plugin: DesktopCodePlugin = {
           label: "Index pattern",
           type: "string",
           required: false,
-          defaultValue: "wazuh-alerts-*",
+          placeholder: "wazuh-alerts-*",
+          description:
+            "Defaults to the first configured index pattern or wazuh-alerts-*.",
         },
         {
           key: "limit",
@@ -1421,4 +1446,5 @@ const plugin: DesktopCodePlugin = {
   ],
 };
 
+export { plugin };
 export default plugin;

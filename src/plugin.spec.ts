@@ -7,9 +7,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpsServer } from "node:https";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createServer as createTlsServer } from "node:tls";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   assertPluginManifestSafety,
+  buildPluginInputSchema,
   desktopCodePluginSchema,
   toPluginDescriptor,
   type DesktopPluginCodeActionContext,
@@ -24,7 +26,7 @@ import {
   createTextResponse,
 } from "@bitsentry/plugin-sdk/testing";
 
-import plugin from "./plugin.js";
+import plugin, { plugin as namedPlugin } from "./plugin.js";
 
 const host: DesktopPluginCodeHostContext = createTestHostContext();
 
@@ -194,7 +196,8 @@ describe("Wazuh plugin package", () => {
     vi.unstubAllGlobals();
   });
 
-  it("satisfies strict plugin SDK manifest schema and read-only safety invariants", () => {
+  it("satisfies strict plugin SDK manifest schema, preserves named export, and enforces read-only safety", () => {
+    expect(namedPlugin).toBe(plugin);
     const parsed = desktopCodePluginSchema.parse(plugin);
     const descriptor = toPluginDescriptor(parsed);
     expect(() => {
@@ -336,7 +339,6 @@ describe("Wazuh plugin package", () => {
         {
           query_string: {
             query: "rule.level:>=10",
-            allow_leading_wildcard: false,
             max_determinized_states: 10_000,
           },
         },
@@ -585,9 +587,10 @@ describe("Wazuh plugin package", () => {
       timestamp: null,
       firstSeen: null,
       lastSeen: null,
-      culprit: "/var/log/auth.log",
+      culprit: "prod-api-1",
       user: { username: "deploy" },
       serverName: "prod-api-1",
+      transactionName: "/var/log/auth.log",
     });
     expect(issues[1]).toMatchObject({
       timestamp: null,
@@ -742,6 +745,9 @@ describe("Wazuh plugin package", () => {
     "wazuh-alerts-*#fragment",
     "wazuh-alerts-..-*",
     "wazuh alerts-*",
+    "wazuh-alerts-*:secret-index",
+    "remote:wazuh-alerts-*",
+    "+wazuh-alerts-*",
   ])(
     "rejects injected or traversal indexPattern %s on search_alerts before fetch",
     async (badPattern) => {
@@ -757,10 +763,27 @@ describe("Wazuh plugin package", () => {
     },
   );
 
+  it.each(["_all", ".kibana", "-wazuh-alerts-*"])(
+    "rejects reserved or leading-operator indexPattern %s before fetch",
+    async (badPattern) => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(
+        action("search_alerts").execute(
+          context("search_alerts", { indexPattern: badPattern }),
+        ),
+      ).rejects.toThrow('must not start with "-", "_", or "."');
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     "wazuh-states-vulnerabilities-a/../../_cluster/settings#",
     "wazuh-states-vulnerabilities-*/_delete_by_query?q=",
     "wazuh-states-vulnerabilities-..-*",
+    "wazuh-states-vulnerabilities-*:*",
+    "wazuh-states-vulnerabilities-x:secret",
   ])(
     "rejects injected or traversal indexPattern %s on vulnerability actions before fetch",
     async (badPattern) => {
@@ -785,6 +808,9 @@ describe("Wazuh plugin package", () => {
     const stubFetch = createStubFetch([
       createJsonResponse({ hits: { total: { value: 0 }, hits: [] } }),
       createJsonResponse({ hits: { total: { value: 0 }, hits: [] } }),
+      createJsonResponse({ hits: { total: { value: 0 }, hits: [] } }),
+      createJsonResponse({ hits: { total: { value: 0 }, hits: [] } }),
+      createJsonResponse({ hits: { total: { value: 0 }, hits: [] } }),
     ]);
     vi.stubGlobal("fetch", stubFetch);
 
@@ -794,6 +820,43 @@ describe("Wazuh plugin package", () => {
           "search_alerts",
           { indexPattern: "wazuh-alerts-4.x-2026.06.01" },
           { indexPatterns: ["wazuh-alerts-4.x-*"] },
+        ),
+      ),
+    ).resolves.toMatchObject({ ok: true });
+
+    const hostDefaultedInput = buildPluginInputSchema(
+      action("search_alerts").fields,
+    ).parse({});
+    await expect(
+      action("search_alerts").execute(
+        context("search_alerts", hostDefaultedInput, {
+          indexPatterns: ["wazuh-alerts-4.x-*"],
+        }),
+      ),
+    ).resolves.toMatchObject({ ok: true });
+    expect(stubFetch.calls[1].url).toBe(
+      "https://wazuh.example.com:9200/wazuh-alerts-4.x-*/_search",
+    );
+
+    await expect(
+      action("search_alerts").execute(
+        context(
+          "search_alerts",
+          { indexPattern: "wazuh-alerts-4.x-*, wazuh-alerts-3.x-*" },
+          { indexPatterns: ["wazuh-alerts-4.x-*, wazuh-alerts-3.x-*"] },
+        ),
+      ),
+    ).resolves.toMatchObject({ ok: true });
+    expect(stubFetch.calls[2].url).toBe(
+      "https://wazuh.example.com:9200/wazuh-alerts-4.x-*,wazuh-alerts-3.x-*/_search",
+    );
+
+    await expect(
+      action("search_alerts").execute(
+        context(
+          "search_alerts",
+          { indexPattern: "*-prod-alerts-*" },
+          { indexPatterns: ["*-alerts-*"] },
         ),
       ),
     ).resolves.toMatchObject({ ok: true });
@@ -819,6 +882,16 @@ describe("Wazuh plugin package", () => {
     ).rejects.toThrow("not permitted by configured indexPatterns");
 
     await expect(
+      action("search_alerts").execute(
+        context(
+          "search_alerts",
+          { indexPattern: "wazuh-alerts-*" },
+          { indexPatterns: 42 },
+        ),
+      ),
+    ).rejects.toThrow("must be an array");
+
+    await expect(
       action("summarize_vulnerabilities").execute(
         context(
           "summarize_vulnerabilities",
@@ -826,18 +899,25 @@ describe("Wazuh plugin package", () => {
           { indexPatterns: ["wazuh-alerts-*"] },
         ),
       ),
-    ).rejects.toThrow("not permitted by configured indexPatterns");
+    ).rejects.toThrow('add "wazuh-states-vulnerabilities-*" to indexPatterns');
 
     await expect(
       action("summarize_vulnerabilities").execute(
         context(
           "summarize_vulnerabilities",
-          { indexPattern: "wazuh-states-vulnerabilities-prod-1" },
-          { indexPatterns: ["wazuh-states-vulnerabilities-prod-*"] },
+          {},
+          {
+            indexPatterns: [
+              "wazuh-alerts-*, wazuh-states-vulnerabilities-prod-*",
+            ],
+          },
         ),
       ),
     ).resolves.toMatchObject({ ok: true });
-    expect(stubFetch.calls).toHaveLength(2);
+    expect(stubFetch.calls[4].url).toBe(
+      "https://wazuh.example.com:9200/wazuh-states-vulnerabilities-prod-*/_search",
+    );
+    expect(stubFetch.calls).toHaveLength(5);
   });
 
   it("refuses cleartext http:// URLs unless allowInsecureHttp is explicitly opted in", async () => {
@@ -924,14 +1004,14 @@ describe("Wazuh plugin package", () => {
   });
 
   it.each([401, 403])(
-    "reports HTTP %s on alert searches as an auth error and redacts credentials",
+    "reports HTTP %s on alert searches with status code and redacts username and password",
     async (status) => {
       const credentials = Buffer.from("wazuh-reader:wazuh-secret").toString(
         "base64",
       );
       const stubFetch = createStubFetch([
         createTextResponse(
-          `Rejected Basic ${credentials} for password wazuh-secret`,
+          `Rejected Basic ${credentials} for user [wazuh-reader] password wazuh-secret`,
           status,
         ),
       ]);
@@ -940,11 +1020,30 @@ describe("Wazuh plugin package", () => {
       const errorPromise = action("search_alerts").execute(
         context("search_alerts", { indexPattern: "wazuh-alerts-*" }),
       );
-      await expect(errorPromise).rejects.toThrow("the index user was rejected");
+      await expect(errorPromise).rejects.toThrow(
+        `failed with status ${String(status)}: the index user was rejected`,
+      );
+      await expect(errorPromise).rejects.not.toThrow("wazuh-reader");
       await expect(errorPromise).rejects.not.toThrow("wazuh-secret");
       await expect(errorPromise).rejects.not.toThrow(credentials);
     },
   );
+
+  it("refuses HTTP 3xx redirects without forwarding credentials", async () => {
+    const stubFetch = createStubFetch([
+      new Response(null, {
+        status: 302,
+        headers: { location: "https://evil.example.com/" },
+      }),
+    ]);
+    vi.stubGlobal("fetch", stubFetch);
+
+    await expect(
+      action("search_alerts").execute(
+        context("search_alerts", { indexPattern: "wazuh-alerts-*" }),
+      ),
+    ).rejects.toThrow("redirects are not allowed");
+  });
 
   it("aborts an in-flight alert search when the parent operation is cancelled", async () => {
     const controller = new AbortController();
@@ -1125,6 +1224,26 @@ describe("Wazuh plugin package", () => {
           context(
             "search_alerts",
             {},
+            { indexUrl, caCertPath: "relative/ca.pem" },
+          ),
+        ),
+      ).rejects.toThrow("must be an absolute file path");
+
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
+            { indexUrl, caCertPath: path.join(tempDir, "missing.pem") },
+          ),
+        ),
+      ).rejects.toThrow("Could not open the CA certificate file.");
+
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
             {
               indexUrl: "http://127.0.0.1:9200",
               allowInsecureHttp: true,
@@ -1133,9 +1252,136 @@ describe("Wazuh plugin package", () => {
           ),
         ),
       ).rejects.toThrow("require an https:// Wazuh index URL");
+
+      vi.stubGlobal("fetch", vi.fn());
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
+            { indexUrl, caCertPem: serverCert.certPem },
+          ),
+        ),
+      ).rejects.toThrow("host-managed fetch transport is active");
+      vi.unstubAllGlobals();
     } finally {
       await new Promise<void>((resolve) => {
         server.close(() => {
+          resolve();
+        });
+      });
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles redirects, timeouts, body limits, and invalid status lines safely on the custom CA transport", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "wazuh-ca-edge-"));
+    const serverCert = generateSelfSignedCert(tempDir, "edge");
+    let mode: "redirect" | "stall" | "oversized" = "redirect";
+
+    const server = createHttpsServer(
+      { key: serverCert.keyPem, cert: serverCert.certPem },
+      (_req, res) => {
+        if (mode === "redirect") {
+          res.writeHead(302, { location: "https://127.0.0.1/other" });
+          res.end();
+          return;
+        }
+        if (mode === "oversized") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("x".repeat(2 * 1024 * 1024 + 64));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.write('{"hits":');
+      },
+    );
+
+    const badStatusServer = createTlsServer(
+      { key: serverCert.keyPem, cert: serverCert.certPem },
+      (socket) => {
+        socket.once("data", () => {
+          socket.end("HTTP/1.1 999 Weird\r\nContent-Length: 0\r\n\r\n");
+        });
+      },
+    );
+
+    try {
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => {
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        badStatusServer.listen(0, "127.0.0.1", () => {
+          resolve();
+        });
+      });
+      const address = server.address();
+      const badAddress = badStatusServer.address();
+      if (
+        address === null ||
+        typeof address === "string" ||
+        badAddress === null ||
+        typeof badAddress === "string"
+      ) {
+        throw new Error("Expected numeric loopback addresses.");
+      }
+      const indexUrl = `https://127.0.0.1:${String(address.port)}`;
+      const badStatusUrl = `https://127.0.0.1:${String(badAddress.port)}`;
+
+      mode = "redirect";
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
+            { indexUrl, caCertPem: serverCert.certPem },
+          ),
+        ),
+      ).rejects.toThrow("redirects are not allowed");
+
+      mode = "oversized";
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
+            { indexUrl, caCertPem: serverCert.certPem },
+          ),
+        ),
+      ).rejects.toThrow("exceeded maximum allowed size");
+
+      mode = "stall";
+      await expect(
+        action("search_alerts").execute({
+          ...context(
+            "search_alerts",
+            {},
+            { indexUrl, caCertPem: serverCert.certPem },
+          ),
+          operation: createTestOperationContext({ timeoutMs: 80 }),
+        }),
+      ).rejects.toThrow("timed out");
+
+      await expect(
+        action("search_alerts").execute(
+          context(
+            "search_alerts",
+            {},
+            { indexUrl: badStatusUrl, caCertPem: serverCert.certPem },
+          ),
+        ),
+      ).rejects.toThrow("unsupported HTTP status code (999)");
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      });
+      await new Promise<void>((resolve) => {
+        badStatusServer.close(() => {
           resolve();
         });
       });
