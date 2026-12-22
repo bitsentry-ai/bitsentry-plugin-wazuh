@@ -201,17 +201,18 @@ export async function postWazuhSearch(
   if (!res.ok) {
     const s = res.status;
     if (s !== 0) {
-      let msg = `the search failed (${res.error})`;
+      const type = /"type"\s*:\s*"([a-z_]{1,60}_exception)"/.exec(
+        res.bodyText ?? "",
+      )?.[1];
+      let msg = `the search failed (${type ?? "unknown reason"})`;
       if (s === 401 || s === 403) msg = "the index user was rejected.";
-      else if (s === 404) msg = `no index matches ${pat} (${res.error})`;
+      else if (s === 404) msg = `no index matches ${pat}`;
       else if (s >= 200 && s < 300) msg = res.error;
       throw new Error(`${op} failed with status ${String(s)}: ${msg}`);
     }
     if (res.timedOut === true) throw new Error(`${op} timed out.`);
-    const reason = describeNetworkError(lastErr);
-    if (reason !== undefined)
-      throw new Error(`${op} failed: ${reason}`, { cause: lastErr });
-    throw new Error(`${op} failed: ${res.error}`);
+    const reason = describeNetworkError(lastErr) ?? res.error;
+    throw new Error(`${op} failed: ${reason}`);
   }
   if (!p.isPlainRecord(res.data))
     throw new Error(`${op} returned an unexpected non-object JSON response.`);

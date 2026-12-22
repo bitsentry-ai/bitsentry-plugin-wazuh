@@ -1003,6 +1003,21 @@ describe("Wazuh plugin package", () => {
     ).rejects.toThrow("no index matches wazuh-alerts-missing-*");
   });
 
+  it("never repeats the search when the server echoes it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createTextResponse("Bad request: private-host-name", 400),
+      ]),
+    );
+
+    await expect(
+      action("search_alerts").execute(
+        context("search_alerts", { indexPattern: "wazuh-alerts-*" }),
+      ),
+    ).rejects.toThrow(/^(?!.*private-host-name).*status 400/s);
+  });
+
   it.each([401, 403])(
     "reports HTTP %s on alert searches with status code and redacts username and password",
     async (status) => {
