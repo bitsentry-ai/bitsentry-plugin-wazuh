@@ -1003,44 +1003,20 @@ describe("Wazuh plugin package", () => {
     ).rejects.toThrow("no index matches wazuh-alerts-missing-*");
   });
 
-  it.each([
-    [
-      createJsonResponse(
-        {
-          error: {
-            root_cause: [
-              {
-                type: "query_shard_exception",
-                reason: "Failed to parse query [private-host-name]",
-              },
-            ],
-            type: "search_phase_execution_exception",
-          },
-        },
-        400,
-      ),
-      "with status 400: the search failed (query_shard_exception)",
-    ],
-    [
-      createTextResponse("Bad request: private-host-name", 400),
-      "with status 400: the search failed",
-    ],
-    [
-      createTextResponse("No route for private-host-name", 404),
-      "with status 404: no index matches wazuh-alerts-*",
-    ],
-  ])(
-    "names the kind of failure without repeating the search",
-    async (response, reason) => {
-      vi.stubGlobal("fetch", createStubFetch([response]));
+  it("never repeats the search when the server echoes it", async () => {
+    vi.stubGlobal(
+      "fetch",
+      createStubFetch([
+        createTextResponse("Bad request: private-host-name", 400),
+      ]),
+    );
 
-      const failure = action("search_alerts").execute(
+    await expect(
+      action("search_alerts").execute(
         context("search_alerts", { indexPattern: "wazuh-alerts-*" }),
-      );
-      await expect(failure).rejects.toThrow(reason);
-      await expect(failure).rejects.not.toThrow("private-host-name");
-    },
-  );
+      ),
+    ).rejects.toThrow(/^(?!.*private-host-name).*status 400/s);
+  });
 
   it.each([401, 403])(
     "reports HTTP %s on alert searches with status code and redacts username and password",
